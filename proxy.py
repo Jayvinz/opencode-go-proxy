@@ -2176,83 +2176,178 @@ class ModelCatalog:
 DASHBOARD = r"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
 <title>OpenCode Go 转发面板</title>
 <style>
 :root{
-  --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
-  --fg:#e6e9ef; --dim:#8b93a3; --accent:#4d9fff; --ok:#3ecf8e;
-  --warn:#f5a524; --err:#f34d4d; --mono:ui-monospace,SFMono-Regular,"Cascadia Code",Consolas,monospace;
+  color-scheme:dark;
+  --bg:#0b0e14; --panel:#12161f; --panel2:#181d28; --line:#232a36; --line2:#1a212d;
+  --fg:#e8edf5; --dim:#8b95a8; --faint:#606b7e;
+  --accent:#5aa2ff; --ok:#3ecf8e; --warn:#f2a93b; --err:#f2565b; --violet:#a78bfa;
+  --mono:ui-monospace,SFMono-Regular,"JetBrains Mono","Cascadia Code",Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
 }
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);
-  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
-header{padding:14px 22px;border-bottom:1px solid var(--line);display:flex;
-  align-items:center;gap:12px;background:var(--panel);flex-wrap:wrap}
-h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
-.dot{width:8px;height:8px;border-radius:50%;background:var(--err);box-shadow:0 0 8px currentColor}
-.dot.on{background:var(--ok)}
-.meta{margin-left:auto;font:12px/1.5 var(--mono);color:var(--dim)}
-.ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px 22px 0}
-select,button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
-  border-radius:7px;padding:6px 10px;font:12px var(--mono);outline:none}
-select:hover,button:hover{border-color:var(--accent)}
-button{cursor:pointer}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));
-  gap:12px;padding:14px 22px}
-.periods{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px 22px 0}
-@media(max-width:820px){.periods{grid-template-columns:1fr}}
-.pcard{background:linear-gradient(180deg,#1a2029,#171a21);border:1px solid var(--line);
-  border-radius:12px;padding:14px 17px}
-.ph{display:flex;align-items:baseline;gap:9px;margin-bottom:11px}
-.ptitle{font-size:13px;font-weight:600;letter-spacing:.4px}
-.pdate{font:11px var(--mono);color:var(--dim);margin-left:auto}
-.pgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-.pitem .pk{font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.6px}
-.pitem .pv{font:600 18px/1.35 var(--mono);margin-top:3px;font-variant-numeric:tabular-nums}
-.pitem .pv.money{color:var(--ok)}
-.pfoot{margin-top:10px;padding-top:9px;border-top:1px dashed var(--line);
-  font:11px var(--mono);color:var(--dim);display:flex;gap:14px;flex-wrap:wrap}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;color:var(--fg);background:var(--bg);
+  background-image:radial-gradient(900px 420px at 12% -8%,#16233a66,transparent 70%);
+  background-repeat:no-repeat;
+  font:13.5px/1.5 var(--sans);-webkit-font-smoothing:antialiased}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:6px}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;
+  clip:rect(0 0 0 0);white-space:nowrap;border:0}
+
+/* ---------- 顶栏 ---------- */
+header{position:sticky;top:0;z-index:20;display:flex;align-items:center;gap:10px;
+  flex-wrap:wrap;padding:11px 20px;border-bottom:1px solid var(--line);
+  background:rgba(11,14,20,.86);-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--err);
+  box-shadow:0 0 0 3px #f2565b22,0 0 9px #f2565b99;transition:background .3s,box-shadow .3s}
+.dot.on{background:var(--ok);box-shadow:0 0 0 3px #3ecf8e22,0 0 9px #3ecf8e99}
+h1{margin:0;font-size:14.5px;font-weight:600;letter-spacing:.2px;white-space:nowrap}
+h1 span{color:var(--faint);font-weight:500}
+.chips{margin-left:auto;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.chip{display:inline-flex;align-items:center;gap:4px;padding:2.5px 9px;border-radius:99px;
+  border:1px solid var(--line);background:#0e131c;white-space:nowrap;
+  font:11px/1.55 var(--mono);color:var(--dim)}
+.chip b{font-weight:600;color:var(--fg)}
+
+/* ---------- 工具栏 ---------- */
+.toolbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:12px 20px 0}
+.toolbar .sep{width:1px;height:20px;background:var(--line);margin:0 2px}
+.toolbar .grow{flex:1 1 0}
+select,.btn{height:32px;border-radius:8px;border:1px solid var(--line);background:var(--panel2);
+  color:var(--fg);font:12px var(--sans);
+  transition:background-color .16s,border-color .16s,color .16s}
+select{appearance:none;-webkit-appearance:none;cursor:pointer;padding:0 28px 0 10px;
+  background-repeat:no-repeat;background-position:right 9px center;background-size:11px;
+  background-image:url("data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3 4.5 6 7.5 9 4.5' fill='none' stroke='%238b95a8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E")}
+select:hover,.btn:hover{background-color:#1e2533;border-color:#394354}
+.btn{display:inline-flex;align-items:center;gap:6px;padding:0 12px;cursor:pointer;
+  font-weight:500;white-space:nowrap}
+.btn svg{width:14px;height:14px;flex:none}
+.btn:active{background-color:#161c27}
+.btn:disabled{opacity:.55;cursor:progress}
+
+/* ---------- 今日 / 本月 ---------- */
+.periods{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  gap:10px;padding:12px 20px 0}
+@media (max-width:800px){.periods{grid-template-columns:1fr}}
+.pcard{position:relative;overflow:hidden;border:1px solid var(--line);border-radius:12px;
+  padding:12px 15px 11px;background:linear-gradient(180deg,#141a25,#11151d)}
+.pcard::before{content:"";position:absolute;left:0;right:0;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,#3a4763,transparent)}
+.ph{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+.ptitle{font-size:12.5px;font-weight:600;letter-spacing:.3px}
+.pdate{margin-left:auto;font:11px var(--mono);color:var(--faint)}
+.pgrid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+.pk{font-size:10.5px;color:var(--dim);letter-spacing:.02em;white-space:nowrap}
+.pv{margin-top:2px;white-space:nowrap;font:600 17.5px/1.3 var(--mono);
+  font-variant-numeric:tabular-nums;letter-spacing:-.01em}
+.pv.money{color:var(--ok)}
+.pdeltas{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
+.delta{display:inline-flex;align-items:center;gap:3px;padding:3px 7px;border-radius:99px;
+  border:1px solid var(--line);background:#0e131c;
+  font:10.5px/1 var(--mono);color:var(--dim);white-space:nowrap}
+.delta svg{width:9px;height:9px;flex:none}
+.delta.down svg{transform:rotate(180deg)}
+.delta.down{color:var(--faint)}
+.delta .dl{color:var(--faint);margin-left:1px}
+.pbar{height:3px;margin-top:10px;border-radius:2px;background:#1b222e;overflow:hidden}
+.pbar i{display:block;height:100%;width:0;border-radius:2px;
+  background:linear-gradient(90deg,#2f6fb8,var(--accent));transition:width .4s ease}
+.pfoot{display:flex;flex-wrap:wrap;gap:3px 6px;margin-top:9px;padding-top:8px;
+  border-top:1px dashed var(--line);font:10.5px/1.7 var(--mono);color:var(--dim)}
+.pfoot>span+span::before{content:"·";color:#4a5468;margin:0 7px 0 1px}
 .pfoot b{color:var(--fg);font-weight:600}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
-.card .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.7px}
-.card .v{font:600 21px/1.3 var(--mono);margin-top:6px;font-variant-numeric:tabular-nums}
-.card .u{font-size:12px;color:var(--dim);font-weight:400;margin-left:3px}
-.card.hl .v{color:var(--accent)} .card.good .v{color:var(--ok)}
-section{padding:0 22px 22px}
-h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px;
-  margin:16px 0 9px;font-weight:600}
-table{width:100%;border-collapse:collapse;font:12px/1.5 var(--mono);
-  background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-th{background:var(--panel2);color:var(--dim);font-weight:600;text-align:right;
-  padding:9px 11px;white-space:nowrap;font-size:11px;
-  text-transform:uppercase;letter-spacing:.5px}
-th:first-child,td:first-child,th.l,td.l{text-align:left}
-td{padding:8px 11px;border-top:1px solid var(--line);text-align:right;
-  font-variant-numeric:tabular-nums;white-space:nowrap}
-tbody tr:hover{background:var(--panel2)}
-.num{color:var(--fg)} .dim{color:var(--dim)}
+.pfoot .pf-basis{color:var(--faint)}
+
+/* ---------- KPI ---------- */
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));
+  gap:10px;padding:10px 20px 0}
+@media (max-width:1180px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:560px){.kpis{grid-template-columns:1fr}}
+.kpi-group{border:1px solid var(--line);border-radius:12px;padding:9px 9px 10px;
+  background:linear-gradient(180deg,#131822,#10141c)}
+.kg-head{display:flex;align-items:center;gap:6px;margin:2px 0 8px 3px;
+  font-size:10px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:var(--faint)}
+.kg-head i{display:block;width:5px;height:5px;border-radius:2px;flex:none;background:var(--accent)}
+.kpi-group[data-tone="ok"] .kg-head i{background:var(--ok)}
+.kpi-group[data-tone="warn"] .kg-head i{background:var(--warn)}
+.kpi-group[data-tone="violet"] .kg-head i{background:var(--violet)}
+.kg-body{display:flex;gap:6px}
+.kpi{flex:1 1 0;min-width:0;padding:8px 9px 9px;border:1px solid #1c2330;border-radius:8px;
+  background:#0d1219;overflow:hidden;
+  transition:border-color .16s,background-color .16s}
+.kpi:hover{border-color:#2c3747;background:#0f1520}
+.kpi .k{font-size:10.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi .v{margin-top:3px;white-space:nowrap;font:600 16.5px/1.25 var(--mono);
+  font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+.u{font-size:11px;font-weight:500;color:var(--dim);margin-left:1px;letter-spacing:0}
+
+/* ---------- 表格 ---------- */
+section{padding:0 20px 18px}
+h2{display:flex;align-items:baseline;gap:8px;margin:18px 0 8px;
+  font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase;color:var(--dim)}
+h2 em{font:11px var(--mono);font-style:normal;letter-spacing:0;text-transform:none;color:var(--faint)}
+.twrap{overflow-x:auto;border:1px solid var(--line);border-radius:10px;background:var(--panel);
+  scrollbar-width:thin}
+.twrap::-webkit-scrollbar{height:9px}
+.twrap::-webkit-scrollbar-thumb{background:#2a3342;border-radius:5px}
+.twrap::-webkit-scrollbar-track{background:transparent}
+.twrap:focus-visible{outline-offset:-2px}
+table{width:100%;border-collapse:collapse;font:12px/1.55 var(--mono)}
+table.wide{min-width:920px}
+th{padding:8px 11px;border-bottom:1px solid var(--line);background:var(--panel2);
+  color:var(--dim);font-size:11px;font-weight:600;letter-spacing:.04em;
+  text-align:right;white-space:nowrap}
+th.l,td.l{text-align:left}
+th.g,td.g{border-left:1px solid #1e2532}
+td{padding:7px 11px;border-bottom:1px solid var(--line2);text-align:right;
+  white-space:nowrap;font-variant-numeric:tabular-nums}
+tbody tr:last-child td{border-bottom:0}
+tbody tr:hover td{background:#151b26}
+.num{color:var(--fg)} .dim{color:var(--faint)}
 .ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
 .pill{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;
   border:1px solid var(--line)}
 .pill.s{color:var(--accent);border-color:#2b4a73;background:#16243a}
 .pill.n{color:var(--dim)}
-.pill.mm{color:#c084fc;border-color:#4c3070;background:#241a33}
-.bar{height:4px;border-radius:2px;background:var(--line);overflow:hidden;
-  width:56px;display:inline-block;vertical-align:middle;margin-right:6px}
+.pill.mm{color:var(--violet);border-color:#4c3070;background:#241a33}
+.bar{display:inline-block;vertical-align:middle;width:52px;height:4px;margin-right:6px;
+  border-radius:2px;background:var(--line);overflow:hidden}
 .bar i{display:block;height:100%;background:var(--ok)}
-.empty{text-align:center;color:var(--dim);padding:34px 0}
-.flash{animation:f .8s ease-out}
-@keyframes f{from{background:#1d3a2c}to{background:transparent}}
-.scroll{max-height:none}
+.empty{padding:28px 0;text-align:center;color:var(--faint);font:12.5px var(--sans)}
+.flash td{animation:flash .7s ease-out}
+@keyframes flash{from{background-color:#15311f}to{background-color:transparent}}
+
+@media (max-width:640px){
+  header,.toolbar,section{padding-left:13px;padding-right:13px}
+  .periods,.kpis{padding-left:13px;padding-right:13px}
+  .kpis{grid-template-columns:1fr}
+  h1 span{display:none}
+}
+@media (max-width:420px){
+  .pv{font-size:16px}
+  .kg-body{flex-wrap:wrap}
+  .kg-body .kpi{flex:1 1 82px}
+}
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.001ms !important;transition-duration:.001ms !important}
+  .delta.down svg{transform:rotate(180deg)}
+}
 </style></head><body>
 
 <header>
-  <span class="dot" id="dot"></span>
-  <h1>OpenCode Go · 转发面板</h1>
-  <span class="meta" id="meta">连接中…</span>
+  <div class="brand">
+    <span class="dot" id="dot" aria-hidden="true"></span>
+    <h1>OpenCode Go <span>· 转发面板</span></h1>
+  </div>
+  <div class="chips" id="meta"><span class="chip">连接中…</span></div>
 </header>
 
-<div class="ctl">
+<div class="toolbar">
+  <label class="sr-only" for="f-hours">时间范围</label>
   <select id="f-hours">
     <option value="1">最近 1 小时</option>
     <option value="6">最近 6 小时</option>
@@ -2260,84 +2355,167 @@ tbody tr:hover{background:var(--panel2)}
     <option value="168">最近 7 天</option>
     <option value="8760">全部</option>
   </select>
+  <label class="sr-only" for="f-model">模型筛选</label>
   <select id="f-model"><option value="">全部模型</option></select>
+  <label class="sr-only" for="f-status">状态筛选</label>
   <select id="f-status">
     <option value="">全部状态</option>
     <option value="ok">仅成功</option>
     <option value="err">仅失败</option>
   </select>
-  <button id="btn-csv">导出 CSV</button>
-  <button id="btn-sync">同步模型目录</button>
+  <span class="sep" aria-hidden="true"></span>
+  <button class="btn" id="btn-refresh" type="button">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.4 8a5.4 5.4 0 1 1-1.6-3.8M13.6 2.6V5.2h-2.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    刷新
+  </button>
+  <span class="grow"></span>
+  <button class="btn" id="btn-csv" type="button">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.4v7.2m0 0 2.6-2.6M8 9.6 5.4 7M3 11.6v1.9h10v-1.9" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    导出 CSV
+  </button>
+  <button class="btn" id="btn-sync" type="button">
+    <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8a5 5 0 0 1 8.6-3.5M13 8a5 5 0 0 1-8.6 3.5M3.3 2.9v2.6h2.6M12.7 13.1v-2.6h-2.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    同步模型目录
+  </button>
 </div>
 
 <div class="periods">
   <div class="pcard">
     <div class="ph"><span class="ptitle">今日</span><span class="pdate" id="p-today-date"></span></div>
     <div class="pgrid">
-      <div class="pitem"><div class="pk">请求</div><div class="pv" id="p-today-req">0</div></div>
-      <div class="pitem"><div class="pk">Token 总数</div><div class="pv" id="p-today-tok">0</div></div>
-      <div class="pitem"><div class="pk">预估费用</div><div class="pv money" id="p-today-cost">—</div></div>
+      <div><div class="pk">请求</div><div class="pv" id="p-today-req">0</div></div>
+      <div><div class="pk">Token 总数</div><div class="pv" id="p-today-tok">0</div></div>
+      <div><div class="pk">预估费用</div><div class="pv money" id="p-today-cost">—</div></div>
     </div>
+    <div class="pdeltas" id="p-today-delta"></div>
     <div class="pfoot" id="p-today-foot"></div>
   </div>
   <div class="pcard">
     <div class="ph"><span class="ptitle">本月</span><span class="pdate" id="p-month-date"></span></div>
     <div class="pgrid">
-      <div class="pitem"><div class="pk">请求</div><div class="pv" id="p-month-req">0</div></div>
-      <div class="pitem"><div class="pk">Token 总数</div><div class="pv" id="p-month-tok">0</div></div>
-      <div class="pitem"><div class="pk">预估费用</div><div class="pv money" id="p-month-cost">—</div></div>
+      <div><div class="pk">请求</div><div class="pv" id="p-month-req">0</div></div>
+      <div><div class="pk">Token 总数</div><div class="pv" id="p-month-tok">0</div></div>
+      <div><div class="pk">预估费用</div><div class="pv money" id="p-month-cost">—</div></div>
     </div>
+    <div class="pdeltas" id="p-month-delta"></div>
+    <div class="pbar" aria-hidden="true"><i id="p-month-bar"></i></div>
     <div class="pfoot" id="p-month-foot"></div>
   </div>
 </div>
 
-<div class="cards">
-  <div class="card hl"><div class="k">窗口请求数</div><div class="v" id="c-total">0</div></div>
-  <div class="card good"><div class="k">缓存命中率</div><div class="v" id="c-rate">0.0<span class="u">%</span></div></div>
-  <div class="card good"><div class="k">平均速度</div><div class="v" id="c-tps">—</div></div>
-  <div class="card"><div class="k">输出 Token</div><div class="v" id="c-out">0<span class="u">M</span></div></div>
-  <div class="card"><div class="k">缓存命中 Token</div><div class="v" id="c-cached">0<span class="u">M</span></div></div>
-  <div class="card"><div class="k">额度消耗 (Go)</div><div class="v" id="c-allow">0<span class="u">$</span></div></div>
-  <div class="card"><div class="k">牌价总额</div><div class="v" id="c-list">0<span class="u">$</span></div></div>
-  <div class="card"><div class="k">平均首字</div><div class="v" id="c-ttft">—</div></div>
-  <div class="card"><div class="k">平均持续</div><div class="v" id="c-dur">—</div></div>
-  <div class="card"><div class="k">图片数</div><div class="v" id="c-img">0</div></div>
-  <div class="card"><div class="k">进行中</div><div class="v" id="c-active">0</div></div>
+<div class="kpis">
+  <div class="kpi-group">
+    <div class="kg-head"><i></i>请求量</div>
+    <div class="kg-body">
+      <div class="kpi"><div class="k">窗口请求</div><div class="v" id="c-total">0</div></div>
+      <div class="kpi"><div class="k">进行中</div><div class="v" id="c-active">0</div></div>
+      <div class="kpi"><div class="k">图片数</div><div class="v" id="c-img">0</div></div>
+    </div>
+  </div>
+  <div class="kpi-group" data-tone="ok">
+    <div class="kg-head"><i></i>Token</div>
+    <div class="kg-body">
+      <div class="kpi"><div class="k">输出</div><div class="v" id="c-out">0</div></div>
+      <div class="kpi"><div class="k">命中缓存</div><div class="v" id="c-cached">0</div></div>
+      <div class="kpi"><div class="k">命中率</div><div class="v" id="c-rate">0.0<span class="u">%</span></div></div>
+    </div>
+  </div>
+  <div class="kpi-group" data-tone="warn">
+    <div class="kg-head"><i></i>性能</div>
+    <div class="kg-body">
+      <div class="kpi"><div class="k">平均速度</div><div class="v" id="c-tps">—</div></div>
+      <div class="kpi"><div class="k">平均首字</div><div class="v" id="c-ttft">—</div></div>
+      <div class="kpi"><div class="k">平均持续</div><div class="v" id="c-dur">—</div></div>
+    </div>
+  </div>
+  <div class="kpi-group" data-tone="violet">
+    <div class="kg-head"><i></i>费用</div>
+    <div class="kg-body">
+      <div class="kpi"><div class="k">额度消耗</div><div class="v" id="c-allow">0<span class="u">$</span></div></div>
+      <div class="kpi"><div class="k">牌价总额</div><div class="v" id="c-list">0<span class="u">$</span></div></div>
+    </div>
+  </div>
 </div>
 
 <section>
-  <h2>逐模型汇总</h2>
-  <table>
-    <thead><tr>
-      <th class="l">模型</th><th>请求</th><th>成功</th>
-      <th>速度 t/s</th><th>输出</th><th>命中</th><th>命中率</th><th>输入</th>
-      <th>额度$</th><th>牌价$</th><th>图片</th><th>平均首字</th><th>平均持续</th>
-    </tr></thead>
-    <tbody id="rows-model"><tr><td colspan="13" class="empty">暂无数据</td></tr></tbody>
-  </table>
+  <h2>逐模型汇总 <em id="h-break"></em></h2>
+  <div class="twrap" role="region" aria-label="逐模型汇总" tabindex="0">
+    <table>
+      <caption class="sr-only">按模型聚合的请求量、Token、缓存命中与费用</caption>
+      <thead><tr>
+        <th class="l" scope="col">模型</th><th scope="col">请求</th><th scope="col">成功</th>
+        <th class="g" scope="col">速度 t/s</th>
+        <th class="g" scope="col">输出</th><th scope="col">命中</th>
+        <th scope="col">命中率</th><th scope="col">输入</th>
+        <th class="g" scope="col">额度$</th><th scope="col">牌价$</th>
+        <th class="g" scope="col">图片</th>
+        <th class="g" scope="col">首字</th><th scope="col">持续</th>
+      </tr></thead>
+      <tbody id="rows-model"><tr><td colspan="13" class="empty">暂无数据</td></tr></tbody>
+    </table>
+  </div>
 </section>
 
 <section>
-  <h2>请求明细</h2>
-  <table>
-    <thead><tr>
-      <th class="l">时间</th><th class="l">模型</th><th class="l">模式</th>
-      <th>状态</th><th>首字</th><th>持续</th><th>速度 t/s</th>
-      <th>输出</th><th>命中</th><th>命中率</th>
-      <th>输入</th><th>推理</th><th>额度$</th>
-      <th class="l">模态</th><th class="l">会话/匹配</th>
-    </tr></thead>
-    <tbody id="rows"><tr><td colspan="15" class="empty">等待请求…</td></tr></tbody>
-  </table>
+  <h2>请求明细 <em id="h-req"></em></h2>
+  <div class="twrap" role="region" aria-label="请求明细" tabindex="0">
+    <table class="wide">
+      <caption class="sr-only">最近 200 条请求的明细记录</caption>
+      <thead><tr>
+        <th class="l" scope="col">时间</th><th class="l" scope="col">模型</th>
+        <th class="l" scope="col">模式</th><th scope="col">状态</th>
+        <th class="g" scope="col">首字</th><th scope="col">持续</th>
+        <th scope="col">速度 t/s</th>
+        <th class="g" scope="col">输出</th><th scope="col">命中</th>
+        <th scope="col">命中率</th><th scope="col">输入</th><th scope="col">推理</th>
+        <th class="g" scope="col">额度$</th>
+        <th class="g" scope="col">模态</th><th class="l" scope="col">会话/匹配</th>
+      </tr></thead>
+      <tbody id="rows"><tr><td colspan="15" class="empty">等待请求…</td></tr></tbody>
+    </table>
+  </div>
 </section>
 
 <script>
-const fmtM = n => { const v=n/1e6;
-  if(!v) return '0';
-  if(v<0.001) return v.toFixed(6);
-  if(v<1) return v.toFixed(4);
-  return v.toFixed(3); };
+const $ = id => document.getElementById(id);
+
+/* ---------------- 数字与单位 ---------------- */
+// Token 数量按量级选单位: 小于 1000 用「个数」, 之后 K / M / B / T。
+// 每个量级保持最多 3 位有效数字 (1.23K / 12.3K / 123K), 并去掉末尾多余的 0,
+// 这样 8 万 和 8 亿 在同一个宽度里都读得出来, 不用先数有几个零。
+const UNITS = [[1e12,'T'],[1e9,'B'],[1e6,'M'],[1e3,'K'],[1,'']];
+function tokParts(n){
+  const v = Number(n);
+  if(!isFinite(v) || v <= 0) return ['0',''];
+  let i = 0;
+  while(i < UNITS.length - 1 && v < UNITS[i][0]) i++;
+  let scaled = v / UNITS[i][0];
+  let dec = scaled < 10 ? 2 : scaled < 100 ? 1 : 0;
+  // 999.6K 四舍五入后是 1000K, 该进位成 1M 而不是显示「1000K」
+  if(i > 0 && parseFloat(scaled.toFixed(dec)) >= 1000){
+    i--; scaled = v / UNITS[i][0];
+    dec = scaled < 10 ? 2 : scaled < 100 ? 1 : 0;
+  }
+  let s = scaled.toFixed(dec);
+  if(s.indexOf('.') >= 0) s = s.replace(/0+$/,'').replace(/\.$/,'');
+  return [s, UNITS[i][1]];
+}
+// 带单位渲染; withTitle 时把精确值放进 title, 需要抠到个位时悬停即可
+const tok = (n, withTitle) => {
+  const [v,u] = tokParts(n);
+  const t = withTitle ? ` title="${num(n)}"` : '';
+  return `<span${t}>${v}${u?`<span class="u">${u}</span>`:''}</span>`;
+};
+const num = n => (Number(n)||0).toLocaleString('en-US');
+const pct = v => (Number(v)*100 || 0).toFixed(1);
 const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'] : [String(Math.round(n)),'ms']);
+// 速度显示: 把不可能的吞吐当成"没测到"。
+// 上游偶尔把整个响应用一个 TCP 包发完, 首字与结尾同一瞬间, 生成耗时
+// 只有零点几毫秒, 于是算出十几万 t/s。老库里已经存了这种值, 前端也要拦。
+// 5000 t/s 远高于任何真实解码速度, 只拦明显不可能的, 不误伤正常值。
+// 卡片和两张表共用 tpsBad 这一个判定, 免得改阈值时漏掉其中一处。
+const tpsBad = v => v==null || v>=5000;
+const tpsTxt = v => tpsBad(v) ? '—' : v.toFixed(1);
 // 美元金额: 定点小数, 最多 5 位, 去掉末位的 0。
 //   不用科学计数法: 单次成本常在 1e-5 量级, "1.3e-5" 与 "2.1e-5" 哪个大
 //   要靠心算, 而 "0.000013" 与 "0.000021" 一眼就能比。
@@ -2353,11 +2531,21 @@ const money = v => {
   let s=v.toFixed(d);
   if(s.indexOf('.')>=0) s=s.replace(/0+$/,'').replace(/\.$/,'');
   return s; };
-const setCard = (id,parts)=>{document.getElementById(id).innerHTML=
-  parts[0]+(parts[1]?`<span class="u">${parts[1]}</span>`:'');};
-const esc = s => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot'}[c]));
+const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
-let lastTop=null, modelList=[];
+const ARROW = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 9.4V2.6M2.9 5.7 6 2.6l3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// 环比角标。上期没有数据时返回空串, 而不是显示一个假的 0% 或 ∞。
+function delta(label, cur, prev){
+  if(!prev) return '';
+  const d = (cur - prev) / prev * 100;
+  const dir = d >= 0 ? 'up' : 'down';
+  const a = Math.abs(d);
+  const txt = a >= 100 ? Math.round(a) + '%' : a >= 10 ? a.toFixed(0) + '%' : a.toFixed(1) + '%';
+  return `<span class="delta ${dir}" title="${label} 较上期 ${d>=0?'+':'-'}${txt}">`
+       + `${ARROW}${txt}<span class="dl">${label}</span></span>`;
+}
+
+let lastTop = null, modelList = [], busy = false;
 
 // 开启下游鉴权后, /api/* 需要凭据。浏览器没法自己加 Authorization 头,
 // 所以: 打开面板时可以在 URL 上带 ?key=xxx, 存进 localStorage 后清掉地址栏,
@@ -2394,25 +2582,58 @@ function afetch(url, opt){
 }
 
 function q(){ return {
-  hours: document.getElementById('f-hours').value,
-  model: document.getElementById('f-model').value,
-  status: document.getElementById('f-status').value }; }
+  hours: $('f-hours').value,
+  model: $('f-model').value,
+  status: $('f-status').value }; }
 
 async function loadModels(){
   try{
     const ms = await afetch('/api/models').then(r=>r.json());
     modelList = ms;
-    const sel = document.getElementById('f-model');
+    const sel = $('f-model');
     const cur = sel.value;
-    sel.innerHTML = '<option value="">全部模型</option>' + ms.map(m=>
-      `<option value="${esc(m.id)}">${esc(m.name||m.id)}
-        <span>${(m.input_mods||[]).includes('image')?' · 视觉':''}</span></option>`).join('');
+    sel.innerHTML = '<option value="">全部模型</option>' + ms.map(m=>{
+      const vis = (m.input_mods||[]).includes('image') ? ' · 视觉' : '';
+      return `<option value="${esc(m.id)}">${esc(m.name||m.id)}${vis}</option>`;
+    }).join('');
     sel.value = cur;
   }catch(e){}
 }
 
+const setDur = (id,v)=>{
+  if(v==null || !isFinite(v)){ $(id).innerHTML='<span class="dim">—</span>'; return; }
+  const [a,u] = durParts(v);
+  $(id).innerHTML = a + (u?`<span class="u">${u}</span>`:'');
+};
+
+function fillPeriod(P, key, prevKey, id){
+  const p = P[key];
+  if(!p) return;
+  $('p-'+id+'-req').innerHTML  = num(p.requests);
+  $('p-'+id+'-tok').innerHTML  = tok(p.total_tokens, true);
+  $('p-'+id+'-cost').innerHTML = p.est_basis==='none'
+    ? '<span class="dim">—</span>'
+    : money(p.est_cost_usd)+'<span class="u">$</span>';
+  const basis = p.est_basis==='allowance' ? '按 Go 额度实际消耗'
+              : p.est_basis==='list_cost' ? '按模型牌价估算' : '无费用数据';
+  $('p-'+id+'-foot').innerHTML = !p.requests
+    ? '<span class="pf-basis">该区间暂无请求</span>'
+    : `<span>输入 <b>${num(p.prompt_tokens)}</b></span>` +
+      `<span>输出 <b>${num(p.output_tokens)}</b></span>` +
+      `<span>命中率 <b>${pct(p.cache_rate)}%</b></span>` +
+      `<span class="pf-basis">${basis}${p.cost_coverage<0.999?` (${Math.round(p.cost_coverage*100)}% 请求有费用数据)`:''}</span>`;
+  const pv = P[prevKey];
+  $('p-'+id+'-delta').innerHTML = pv
+    ? delta('请求', p.requests, pv.requests)
+      + delta('Token', p.total_tokens, pv.total_tokens)
+      + delta('费用', p.est_cost_usd, pv.est_cost_usd)
+    : '';
+}
+
 async function tick(){
-  const {hours,model,status}=q();
+  if(busy) return;          // 上一轮还没回来就跳过, 否则慢请求会把队排爆
+  busy = true;
+  const {hours,model,status} = q();
   try{
     const qs = `hours=${hours}&model=${encodeURIComponent(model)}`;
     const [s,b,r] = await Promise.all([
@@ -2420,83 +2641,72 @@ async function tick(){
       afetch('/api/breakdown?hours='+hours).then(x=>x.json()),
       afetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`).then(x=>x.json())
     ]);
-    document.getElementById('dot').classList.add('on');
-    document.getElementById('meta').textContent =
-      `成功 ${s.ok} / 失败 ${s.failed} · 库 ${(s.db_bytes/1024/1024).toFixed(2)}MB · 累计 ${s.rows_all_time} 条`;
+    $('dot').classList.add('on');
+    $('meta').innerHTML =
+      `<span class="chip">成功 <b class="ok">${num(s.ok)}</b></span>`
+    + `<span class="chip">失败 <b class="${s.failed?'err':'dim'}">${num(s.failed)}</b></span>`
+    + `<span class="chip">库 <b>${(s.db_bytes/1048576).toFixed(2)}</b> MB</span>`
+    + `<span class="chip">累计 <b>${num(s.rows_all_time)}</b> 条</span>`
+    + `<span class="chip">${new Date().toLocaleTimeString('zh-CN',{hour12:false})}</span>`;
 
-    // ---- 今日 / 本月 汇总 ----
+    // ---- 今日 / 本月 ----
     const P = s.periods || {};
-    const tokFmt = n => {
-      if(!n) return '0';
-      if(n<1000) return String(n);
-      if(n<1e6)  return (n/1e3).toFixed(1)+'<span class="u">K</span>';
-      return (n/1e6).toFixed(3)+'<span class="u">M</span>'; };
-    const money2 = v => v==null?'—':money(v)+'<span class="u">$</span>';
-    const fillPeriod = (key, id) => {
-      const p = P[key]; if(!p) return;
-      document.getElementById(`p-${id}-req`).textContent = p.requests;
-      document.getElementById(`p-${id}-tok`).innerHTML = tokFmt(p.total_tokens);
-      document.getElementById(`p-${id}-cost`).innerHTML = money2(p.est_cost_usd);
-      const basis = p.est_basis==='allowance' ? '按 Go 额度实际消耗'
-                  : p.est_basis==='list_cost' ? '按模型牌价估算' : '无费用数据';
-      document.getElementById(`p-${id}-foot`).innerHTML =
-        `输入 <b>${p.prompt_tokens.toLocaleString()}</b>` +
-        ` · 输出 <b>${p.output_tokens.toLocaleString()}</b>` +
-        ` · 命中率 <b>${(p.cache_rate*100).toFixed(1)}%</b>` +
-        ` · <span>${basis}${p.cost_coverage<0.999?` (${(p.cost_coverage*100).toFixed(0)}% 请求有费用数据)`:''}</span>`;
-    };
     if(P.today){
-      document.getElementById('p-today-date').textContent = P.today.label;
-      fillPeriod('today','today');
+      $('p-today-date').textContent = P.today.label + ' · 对比昨日';
+      fillPeriod(P, 'today', 'yesterday', 'today');
     }
     if(P.month){
-      document.getElementById('p-month-date').textContent =
-        `${P.month.label} · 第 ${P.month_elapsed_days} 天`;
-      fillPeriod('month','month');
+      const parts = String(P.month.label).split('-');
+      const yy = Number(parts[0]), mm = Number(parts[1]);
+      const dim = (yy && mm) ? new Date(yy, mm, 0).getDate() : 0;
+      const elapsed = P.month_elapsed_days || 0;
+      $('p-month-date').textContent = `${P.month.label} · 第 ${elapsed}${dim?'/'+dim:''} 天`;
+      fillPeriod(P, 'month', 'last_month', 'month');
+      if(dim) $('p-month-bar').style.width = Math.min(100, elapsed/dim*100).toFixed(1) + '%';
     }
 
-    document.getElementById('c-total').textContent=s.total;
-    document.getElementById('c-rate').innerHTML=(s.cache_rate*100).toFixed(1)+'<span class="u">%</span>';
-    document.getElementById('c-out').innerHTML=fmtM(s.output_tokens)+'<span class="u">M</span>';
-    document.getElementById('c-cached').innerHTML=fmtM(s.cached_tokens)+'<span class="u">M</span>';
-    // 速度显示: 把不可能的吞吐当成"没测到"。
-    // 上游偶尔把整个响应用一个 TCP 包发完, 首字与结尾同一瞬间, 生成耗时
-    // 只有零点几毫秒, 于是算出十几万 t/s。老库里已经存了这种值, 前端也要拦。
-    // 5000 t/s 远高于任何真实解码速度, 只拦明显不可能的, 不误伤正常值。
-    // 卡片和两张表共用 tpsBad 这一个判定, 免得改阈值时漏掉其中一处。
-    const tpsBad = v => v==null || v>=5000;
-    const tpsTxt = v => tpsBad(v) ? '—' : v.toFixed(1);
-    document.getElementById('c-tps').innerHTML = tpsBad(s.speed_tps) ? '—'
+    // ---- KPI ----
+    $('c-total').textContent = num(s.total);
+    $('c-active').textContent = num(s.active);
+    $('c-img').textContent = num(s.image_count);
+    $('c-out').innerHTML = tok(s.output_tokens, true);
+    $('c-cached').innerHTML = tok(s.cached_tokens, true);
+    $('c-rate').innerHTML = pct(s.cache_rate)+'<span class="u">%</span>';
+    $('c-tps').innerHTML = tpsBad(s.speed_tps) ? '<span class="dim">—</span>'
       : `${tpsTxt(s.speed_tps)}<span class="u">t/s</span>`;
-    document.getElementById('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
-    document.getElementById('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
-    setCard('c-ttft',durParts(s.avg_ttft_ms));
-    setCard('c-dur',durParts(s.avg_duration_ms));
-    document.getElementById('c-img').textContent=s.image_count;
-    document.getElementById('c-active').textContent=s.active;
+    $('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
+    $('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
+    setDur('c-ttft', s.avg_ttft_ms);
+    setDur('c-dur',  s.avg_duration_ms);
 
-    const mb=document.getElementById('rows-model');
+    // ---- 逐模型 ----
+    $('h-break').textContent = b.length ? b.length + ' 个模型' : '';
+    const mb = $('rows-model');
     mb.innerHTML = b.length ? b.map(x=>{
-      const rate=x.cache_rate*100;
+      const rate = x.cache_rate*100;
+      const [t1,u1] = durParts(x.avg_ttft_ms);
+      const [t2,u2] = durParts(x.avg_duration_ms);
       return `<tr>
         <td class="l">${esc(x.model)}</td>
-        <td>${x.total}</td><td class="ok">${x.ok}</td>
-        <td class="${(!x.speed_tps||tpsBad(x.speed_tps))?'dim':'ok'}">${tpsTxt(x.speed_tps)}</td>
-        <td class="num">${fmtM(x.output_tokens)}</td>
-        <td class="${x.cached_tokens?'ok':'dim'}">${fmtM(x.cached_tokens)}</td>
+        <td>${num(x.total)}</td><td class="ok">${num(x.ok)}</td>
+        <td class="g ${(!x.speed_tps||tpsBad(x.speed_tps))?'dim':'ok'}">${tpsTxt(x.speed_tps)}</td>
+        <td class="g">${tok(x.output_tokens, true)}</td>
+        <td class="${x.cached_tokens?'ok':'dim'}">${tok(x.cached_tokens, true)}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
-        <td class="dim">${x.prompt_tokens}</td>
-        <td class="dim">${x.allowance_usd?money(x.allowance_usd):'—'}</td>
+        <td class="dim">${tok(x.prompt_tokens, true)}</td>
+        <td class="g dim">${x.allowance_usd?money(x.allowance_usd):'—'}</td>
         <td class="dim">${x.list_cost_usd?money(x.list_cost_usd):'—'}</td>
-        <td class="${x.image_count?'':'dim'}">${x.image_count||0}</td>
-        <td>${durParts(x.avg_ttft_ms)[0]}${durParts(x.avg_ttft_ms)[1]}</td>
-        <td>${durParts(x.avg_duration_ms)[0]}${durParts(x.avg_duration_ms)[1]}</td>
+        <td class="g ${x.image_count?'':'dim'}">${num(x.image_count)}</td>
+        <td class="g">${t1}${u1}</td>
+        <td>${t2}${u2}</td>
       </tr>`;}).join('') : '<tr><td colspan="13" class="empty">暂无数据</td></tr>';
 
-    const tb=document.getElementById('rows');
+    // ---- 明细 ----
+    $('h-req').textContent = r.length ? '最近 ' + r.length + ' 条' : '';
+    const tb = $('rows');
     if(!r.length){ tb.innerHTML='<tr><td colspan="15" class="empty">暂无记录</td></tr>'; return; }
     const isNew = lastTop && r[0] && r[0].rid !== lastTop;
-    tb.innerHTML=r.map((x,i)=>{
+    tb.innerHTML = r.map((x,i)=>{
       const inflight = x.in_flight===1;
       const cls = inflight?'warn':(x.status>=200&&x.status<300?'ok':'err');
       const st = inflight?'···':(x.status??'—');
@@ -2508,39 +2718,48 @@ async function tick(){
         <td class="l">${esc(x.model)}</td>
         <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span></td>
         <td class="${cls}">${st}</td>
-        <td class="${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
+        <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
         <td class="${(!x.speed_tps||tpsBad(x.speed_tps))?'dim':'ok'}">${inflight?'<span class="dim">…</span>':tpsTxt(x.speed_tps)}</td>
-        <td class="num">${x.output_tokens?fmtM(x.output_tokens):'<span class=dim>0</span>'}</td>
-        <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?fmtM(x.cached_tokens):'0'}</td>
+        <td class="g">${x.output_tokens?tok(x.output_tokens,true):'<span class="dim">0</span>'}</td>
+        <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?tok(x.cached_tokens,true):'0'}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
-        <td class="dim">${x.prompt_tokens||0}</td>
-        <td class="dim">${x.reasoning_tokens||0}</td>
-        <td class="${x.allowance_usd?'':'dim'}">${x.allowance_usd?money(x.allowance_usd):(x.list_cost_usd?money(x.list_cost_usd):'—')}</td>
-        <td class="l">${multi?`<span class="pill mm">${esc(mm)}</span>`:'<span class="dim">text</span>'}</td>
-        <td class="l dim">${x.sid?x.sid.slice(4,14):''}<span class="dim"> / ${x.match_len??0}</span></td>
+        <td class="dim">${tok(x.prompt_tokens, true)}</td>
+        <td class="dim">${tok(x.reasoning_tokens, true)}</td>
+        <td class="g ${x.allowance_usd?'':'dim'}">${x.allowance_usd?money(x.allowance_usd):(x.list_cost_usd?money(x.list_cost_usd):'—')}</td>
+        <td class="g l">${multi?`<span class="pill mm">${esc(mm)}</span>`:'<span class="dim">text</span>'}</td>
+        <td class="l dim">${x.sid?esc(x.sid.slice(4,14)):''}<span class="dim"> / ${x.match_len??0}</span></td>
       </tr>`;}).join('');
-    if(r[0]) lastTop=r[0].rid;
+    if(r[0]) lastTop = r[0].rid;
   }catch(e){
-    document.getElementById('dot').classList.remove('on');
-    document.getElementById('meta').textContent='连接中断，重试中…';
+    $('dot').classList.remove('on');
+    $('meta').innerHTML = '<span class="chip err">连接中断，重试中…</span>';
+  }finally{
+    busy = false;
   }
 }
 
-document.getElementById('btn-csv').onclick=()=>{
-  const {hours}=q(); location.href='/api/export.csv?hours='+hours; };
-document.getElementById('btn-sync').onclick=async()=>{
-  const b=document.getElementById('btn-sync'); b.textContent='同步中…'; b.disabled=true;
-  try{ const r=await afetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
-       b.textContent = r.ok ? `已同步 ${r.count}` : '同步失败'; await loadModels(); }
-  catch(e){ b.textContent='同步失败'; }
-  setTimeout(()=>{b.textContent='同步模型目录';b.disabled=false;},1500); };
+$('btn-refresh').onclick = () => { tick(); };
+$('btn-csv').onclick = () => { location.href = '/api/export.csv?hours=' + q().hours; };
+$('btn-sync').onclick = async () => {
+  const b = $('btn-sync'); const label = b.innerHTML;
+  b.innerHTML = '同步中…'; b.disabled = true;
+  try{
+    const r = await afetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
+    b.innerHTML = r.ok ? `已同步 ${r.count}` : '同步失败';
+    await loadModels();
+  }catch(e){ b.innerHTML = '同步失败'; }
+  setTimeout(()=>{ b.innerHTML = label; b.disabled = false; }, 1500);
+};
 
-['f-hours','f-model','f-status'].forEach(id=>
-  document.getElementById(id).addEventListener('change',tick));
+$('f-hours').addEventListener('change', tick);
+$('f-model').addEventListener('change', tick);
+$('f-status').addEventListener('change', tick);
 
+// 标签页不可见时不轮询 —— 后台标签每秒烧三次查询没有意义
 loadModels().then(tick);
-setInterval(tick, 1000);
+setInterval(()=>{ if(!document.hidden) tick(); }, 1000);
+document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) tick(); });
 </script>
 </body></html>"""
 

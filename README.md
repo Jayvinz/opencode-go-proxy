@@ -417,6 +417,8 @@ Works with Cline, Continue, LiteLLM, OpenAI SDKs, and most editors.
 Open <http://127.0.0.1:45104/> while the proxy runs.
 
 - Token and cost totals per model, over a selectable window
+- Today / this-month cards with period-over-period deltas and a month progress bar
+- Self-scaling token units: plain counts below 1000, then K / M / B / T; hover for the exact number
 - Per-request table: TTFT, duration, throughput, cache hit rate, status
 - Concurrency gauge for in-flight streams
 - CSV export (`/api/export.csv`) — opens correctly in Excel, including Chinese text
