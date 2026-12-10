@@ -19,11 +19,14 @@ Design notes
 * The interpreter path is resolved and frozen into the unit at install time.
   A venv path in `sys.executable` is intentional: it is what actually works
   today, and a login shell will not necessarily have the same PATH.
-* Secrets are NOT copied into the service definition. The unit runs
-  `scripts/start.sh` / `scripts/start.bat`-equivalent logic through this
-  script, which reads `.env` from the project root at run time. That keeps
-  one source of truth and keeps tokens out of files that may be world-readable
-  (`launchd` plists and systemd units are not private).
+* Secrets are NOT copied into the service definition. The generated unit,
+  plist or Startup-folder launcher just runs `proxy.py`, and `proxy.py`
+  loads `.env` from the project root itself at startup. That keeps one
+  source of truth, keeps tokens out of files that may be world-readable
+  (`launchd` plists and systemd units are not private), and — importantly —
+  does not depend on a shell script being in the path. Autostart runs
+  `proxy.py` directly, so if the env loading lived only in `start.sh` the
+  service would come up healthy and then 401 every request.
 """
 import argparse
 import os

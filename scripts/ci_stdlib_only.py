@@ -26,6 +26,7 @@ FILES = [
     "scripts/ci_gbk_stdout.py",
     "scripts/ci_access_key.py",
     "scripts/ci_logging.py",
+    "scripts/ci_dotenv.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]

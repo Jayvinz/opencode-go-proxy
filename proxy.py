@@ -63,6 +63,62 @@ import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+
+def _load_dotenv(path=None):
+    """把项目根目录的 .env 读进 os.environ。返回实际读到的键值。
+
+    为什么这件事必须在 proxy.py 里做, 而不是只交给 start.sh / start.bat:
+        开机自启 (Startup 文件夹 / systemd / launchd) 都是**直接执行
+        proxy.py**, 不经过任何启动脚本。曾实测过: 自启的服务正常起来、
+        /health 返回 200, 但没读到 key, 于是每个请求都 401 —— 界面上看
+        是"服务在跑", 实际完全不可用。把加载放进程序本身, 所有启动路径
+        (双击、脚本、自启、容器) 就只有一份逻辑。
+
+    已存在的环境变量优先, 不覆盖:
+        命令行 / 系统环境是用户当下的显式意图, .env 只是默认值。
+        反过来的话, 想临时覆盖端口就得先改文件。
+
+    解析规则尽量保守 —— 只做 shell 风格的最小子集, 不追求完整:
+        KEY=value        空格包起来的引号会剥掉
+        export KEY=value 前缀忽略
+        # 开头          注释
+        值里的 # 不当作注释: 口令里出现 # 是常见的, 截断它会造成
+        一个"看起来设对了但永远对不上"的鉴权故障。
+    """
+    env_path = path or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), ".env")
+    if not os.path.isfile(env_path):
+        return {}
+    loaded = {}
+    try:
+        with open(env_path, "r", encoding="utf-8-sig", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].lstrip()
+                if "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+                    v = v[1:-1]
+                if not k:
+                    continue
+                loaded[k] = v
+                # 不覆盖已有值: 显式环境优先于 .env
+                if k not in os.environ:
+                    os.environ[k] = v
+    except OSError:
+        return {}
+    return loaded
+
+
+# 必须在下面读取 OPENCODE_UPSTREAM 之前执行。
+_DOTENV = _load_dotenv()
+
 UPSTREAM = os.environ.get(
     "OPENCODE_UPSTREAM",
     "https://opencode.ai/inference/go/openai/v1/chat/completions")
