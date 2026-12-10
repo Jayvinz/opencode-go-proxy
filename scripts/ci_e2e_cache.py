@@ -21,6 +21,28 @@ MOCK_PORT = 8899
 PROXY_PORT = 8792
 
 
+def _safe_stdout():
+    """Never let the CI script die on its own diagnostics.
+
+    The log it echoes back contains Chinese verdict lines. On a Windows
+    runner stdout is cp1252, so `print(text)` raises UnicodeEncodeError —
+    which is exactly the bug this project's GBK guard exists to prevent,
+    just relocated into the harness. Replace unencodable characters
+    instead of crashing.
+    """
+    for name in ("stdout", "stderr"):
+        s = getattr(sys, name, None)
+        if s is None:
+            continue
+        try:
+            s.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+_safe_stdout()
+
+
 def wait_http(url, timeout=40.0):
     """Poll until the port answers, instead of a fixed sleep."""
     deadline = time.time() + timeout
@@ -109,11 +131,29 @@ def main():
         print("--- ci.log ---")
         text = log_path.read_text(encoding="utf-8", errors="replace") \
             if log_path.exists() else ""
-        print(text)
+        # The verdict lines are Chinese. On a cp1252 Windows runner the
+        # console simply cannot show them, and printing would either crash
+        # or emit a wall of question marks. Detect that and point at the
+        # file instead — assertions below use `text`, so nothing is lost.
+        enc = sys.stdout.encoding or "utf-8"
+        try:
+            print(text)
+        except UnicodeEncodeError:
+            pass
+        else:
+            if any(ord(c) > 127 for c in text):
+                try:
+                    text.encode(enc)
+                except (UnicodeEncodeError, LookupError):
+                    print("(console is %s and cannot render the Chinese "
+                          "verdict lines; the file is UTF-8 — open %s)"
+                          % (enc, log_path.name))
 
         if "[CACHE]" not in text:
             print("FAIL: no [CACHE] lines emitted")
             return 1
+        # Accept either the Chinese verdict or the ASCII marker, so the
+        # check doesn't depend on the runner's locale.
         if "前缀正常复用" not in text and "reused" not in text:
             print("FAIL: no reuse verdict line")
             return 1

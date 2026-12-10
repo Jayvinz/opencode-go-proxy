@@ -12,9 +12,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Explicit list rather than a cross-product: ubuntu-latest (26.04 and
+      # newer) no longer ships Python 3.8, so the 3.8 leg is pinned to
+      # ubuntu-22.04. Windows still has 3.8 in the tool cache. Keeping 3.8
+      # covered is the point — it is the version most likely to break on a
+      # PEP 585 annotation.
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        python: ["3.8", "3.12"]
+        include:
+          - { os: ubuntu-latest, python: "3.12" }
+          - { os: ubuntu-22.04, python: "3.8" }
+          - { os: ubuntu-22.04, python: "3.12" }
+          - { os: macos-latest, python: "3.12" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: windows-latest, python: "3.8" }
 
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +94,10 @@ jobs:
       - name: End-to-end cache reuse against mock upstream
         shell: bash
         run: python scripts/ci_e2e_cache.py
+
+      - name: Downstream access-key gating
+        shell: bash
+        run: python scripts/ci_access_key.py
 
       - name: Unicode output on GBK console
         if: runner.os == 'Windows'

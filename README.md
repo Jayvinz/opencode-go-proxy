@@ -152,6 +152,71 @@ Now a request without a usable client key gets `401`, regardless of what the
 server has configured. Useful when the machine is shared or the port is
 reachable by others.
 
+### Optional: gate access to the proxy itself
+
+`--require-key` solves "who pays". It does **not** solve "who is allowed in" —
+and those are different questions when the server has its own key configured.
+
+If `OPENCODE_API_KEY` is set and the proxy listens on anything other than
+localhost (`--host 0.0.0.0`), then **anyone who can reach the port spends your
+credit**. There is no auth in front of it. Turn on the access gate:
+
+```bash
+python3 proxy.py --access-key my-secret-token
+# or, equivalently:
+PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
+```
+
+Now every client must send `Authorization: Bearer my-secret-token`. Multiple
+tokens are allowed — comma or newline separated, `--access-key` may be
+repeated. A wrong or missing token gets `401`, and the message says which.
+
+**The meaning of `Authorization` changes when the gate is on.** This is the one
+thing to get right:
+
+| | Gating off (default) | Gating on |
+|---|---|---|
+| `Authorization` | upstream API key | **access password** |
+| `X-Upstream-Key` | — | upstream API key (optional) |
+| Upstream key used | client's, else server's | `X-Upstream-Key`, else server's |
+
+The two are kept separate on purpose. If `Authorization` were treated as the
+upstream key while gating was on, the proxy would forward your access password
+to a third party and the real call would fail with a confusing `401`. With
+gating on, the password is only ever compared locally and never leaves the
+machine.
+
+This also means gating and bring-your-own-key compose cleanly:
+
+```bash
+# proxy: gate on, no server key
+python3 proxy.py --access-key team-secret
+
+# client: password + its own upstream key
+curl -H "Authorization: Bearer team-secret" \
+     -H "X-Upstream-Key: oc_sk_client_own" \
+     http://127.0.0.1:8787/v1/chat/completions
+```
+
+Which surfaces are protected:
+
+| Path | Gated |
+|---|---|
+| `/v1/chat/completions` | yes |
+| `/v1/models` | yes — otherwise the cached model list leaks |
+| `/api/*` (dashboard data) | yes |
+| `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
+| `/health` | no — liveness probe for reverse proxies and monitors |
+
+Open the dashboard once as `http://127.0.0.1:8787/?key=my-secret-token`; it
+stores the token in `localStorage` and strips it from the address bar.
+
+`--public` forces the gate off, overriding `PROXY_ACCESS_KEYS`. It exists so a
+shared `.env` can carry a token for the deployment that needs it while you keep
+running locally without one.
+
+Default is off, so upgrading changes nothing.
+
 ---
 
 ## Client configuration
@@ -331,11 +396,14 @@ python proxy.py [options]
   --no-strip            don't normalize volatile text in fingerprints
   --no-sync             skip model catalog sync at startup
   --require-key         require client-supplied keys, ignore the server's
+  --access-key KEY      gate the proxy behind an access password (repeatable)
+  --public              force the access gate off, overriding PROXY_ACCESS_KEYS
   --debug               verbose error output
 ```
 
-Environment: `OPENCODE_API_KEY` (**optional**), `PORT`, `METRICS_DB`, `PROXY_LOG`,
-`OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS`.
+Environment: `OPENCODE_API_KEY` (**optional**), `PROXY_ACCESS_KEYS` (optional),
+`PORT`, `METRICS_DB`, `PROXY_LOG`, `OPENCODE_UPSTREAM`,
+`OPENCODE_UPSTREAM_MODELS`.
 
 ---
 
@@ -392,13 +460,13 @@ real account.
 
 ### The CI checks, runnable locally
 
-CI runs the same three scripts on Linux, macOS and Windows against Python 3.8
-and 3.12. You can run all of them yourself — none of them need a key or network
-access:
+CI runs the same four scripts across Linux, macOS and Windows. You can run all
+of them yourself — none of them need a key or network access:
 
 ```bash
 python scripts/ci_stdlib_only.py          # no third-party imports anywhere
 python scripts/ci_e2e_cache.py            # spins up both mocks, asserts reuse
+python scripts/ci_access_key.py           # access-gating matrix
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
 ```
 
@@ -406,10 +474,17 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
 endpoint instead of sleeping a fixed amount, and tears both down on the way out.
 It exits non-zero if the second call doesn't report cached tokens.
 
+`ci_access_key.py` walks the gating matrix: off (legacy behaviour), on with a
+server key, on without one, multiple keys via `PROXY_ACCESS_KEYS`, `--public`
+overriding it, and which endpoints are protected. It also asserts that the
+access password is never mistaken for an upstream key.
+
 > Python 3.8 support is load-bearing, not aspirational. Annotations like
 > `dict[str, int]` raise `TypeError` at function-definition time on 3.8, so
 > every file that uses them carries `from __future__ import annotations`. CI
 > fails on a missing one rather than leaving it for a 3.8 user to discover.
+> The 3.8 leg is pinned to `ubuntu-22.04`, since newer Ubuntu runners no longer
+> ship that interpreter.
 
 ---
 
@@ -422,11 +497,17 @@ It exits non-zero if the second call doesn't report cached tokens.
 - **`.env` is git-ignored.** So are `*.db` and `*.log`. Do not commit them.
 - **Binds to `127.0.0.1` by default.** Nothing on your network can reach it.
   If you change `--host` to `0.0.0.0`, you are exposing an endpoint that spends
-  money — and since the proxy has no authentication of its own, **everyone who
-  can reach the port can use your server key**. Add a reverse proxy with auth,
-  or run with `--require-key`.
-- There is **no authentication** on the proxy itself. That is intentional for a
-  localhost tool; it is not a public gateway.
+  money. Set `--access-key` (or `PROXY_ACCESS_KEYS`) first — the proxy warns at
+  startup if a server key is configured, the bind address is not loopback, and
+  the gate is off.
+- **Access gating is off by default.** That is intentional for a localhost
+  tool, and it means upgrading does not change behaviour. When the gate is on,
+  the password is compared locally with `hmac.compare_digest` and is never
+  forwarded upstream.
+- **The gate is not a full auth system.** It is a shared-secret whitelist, not
+  per-user accounts: no expiry, no rate limiting, no lockout, and plaintext
+  comparison against a list you maintain by hand. For a public deployment, put
+  a real authenticating reverse proxy in front and keep this on loopback.
 - If a key ever leaks, revoke it at OpenCode. Treat any key in git history as
   compromised even after deletion.
 

@@ -24,6 +24,7 @@ FILES = [
     "scripts/ci_stdlib_only.py",
     "scripts/ci_e2e_cache.py",
     "scripts/ci_gbk_stdout.py",
+    "scripts/ci_access_key.py",
 ]
 
 # sys.stdlib_module_names is 3.10+. Older interpreters (the CI matrix includes

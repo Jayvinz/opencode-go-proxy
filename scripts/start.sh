@@ -41,7 +41,17 @@ fi
 # OPENCODE_API_KEY 是可选的: 不配也能跑, 此时完全依赖下游自带 key。
 if [ -z "${OPENCODE_API_KEY:-}" ]; then
     echo "[info] 未设置 OPENCODE_API_KEY, 仅接受下游自带 Key"
-    echo "[info]   客户端需发送 Authorization: Bearer <key>"
+    if [ -n "${PROXY_ACCESS_KEYS:-}" ]; then
+        echo "[info]   上游 key 走 X-Upstream-Key 请求头"
+    else
+        echo "[info]   客户端需发送 Authorization: Bearer <key>"
+    fi
+fi
+
+# 配了默认 key 又对外开放时, 提醒一句 —— 否则等于把自己的额度送给整个网段。
+if [ -n "${OPENCODE_API_KEY:-}" ] && [ -z "${PROXY_ACCESS_KEYS:-}" ]; then
+    echo "[info] 提示: 未启用下游访问鉴权 (PROXY_ACCESS_KEYS)"
+    echo "[info]   仅本机使用没问题; 若要对外开放, 建议设置 PROXY_ACCESS_KEYS"
 fi
 
 exec "$PY" proxy.py \

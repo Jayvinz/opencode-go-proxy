@@ -45,6 +45,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -116,6 +117,56 @@ def resolve_credentials(auth_header: str, default_key: str) -> tuple[str, str, s
     return "", "anonymous", (
         "no API key available: the client sent none and the server has no "
         "OPENCODE_API_KEY configured")
+
+
+# ================================================================ 下游鉴权
+
+def _parse_key_list(raw: str) -> list[str]:
+    """把 PROXY_ACCESS_KEYS 拆成一组可接受的 key。
+
+    分隔符同时接受逗号和换行 —— 有人喜欢一行一个写, 方便注释掉其中某个。
+    空串和纯空白的项直接丢掉, 否则 "a,,b" 会凭空多出一个"空 key 可通行"。
+    """
+    out = []
+    for part in re.split(r"[,\n\r]+", raw or ""):
+        k = part.strip()
+        if k:
+            out.append(k)
+    return out
+
+
+def check_downstream_auth(auth_header: str, access_keys: list[str]) -> str:
+    """检查下游是否被允许使用这个代理。返回错误信息, 空串表示放行。
+
+    为什么需要这个, 而 resolve_credentials 不够:
+        resolve_credentials 管的是"这次请求用哪个上游 key", 它默认信任
+        调用方。一旦服务端配了 key 并且代理连到了局域网 (--host 0.0.0.0),
+        任何能访问端口的人都能白用你的额度 —— 因为代理自己不做鉴权。
+        这个开关补上那一环。
+
+    与上游 key 校验的区别:
+        * 这里**必须**比对, 因为是本地白名单, 不需要问上游
+        * 上游 key 从不比对, 只透传, 由上游裁决 (格式由上游定义)
+
+    access_keys 为空 = 不启用鉴权, 直接放行。这是默认值,
+    保证老用户升级后行为不变。
+    """
+    if not access_keys:
+        return ""
+
+    raw = (auth_header or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    if not raw:
+        return ("proxy access key required: set an Authorization header to "
+                "one of PROXY_ACCESS_KEYS")
+
+    # 用逐项比对, 不用 set 查找 —— 这里 key 数量是个位数, 方便将来加
+    # 定时安全比较; 而且不希望把 key 放进可被 dump 的容器里。
+    for k in access_keys:
+        if hmac.compare_digest(raw, k):
+            return ""
+    return "invalid proxy access key"
 
 
 # ================================================================ 归一化
@@ -1522,6 +1573,40 @@ const esc = s => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>'
 
 let lastTop=null, modelList=[];
 
+// 开启下游鉴权后, /api/* 需要凭据。浏览器没法自己加 Authorization 头,
+// 所以: 打开面板时可以在 URL 上带 ?key=xxx, 存进 localStorage 后清掉地址栏,
+// 之后所有请求自动带上。没带过又被打回 401 时, 提示用户输入。
+let ACCESS = (()=>{
+  const u = new URL(location.href);
+  const k = u.searchParams.get('key');
+  if(k){
+    localStorage.setItem('proxy_key', k);
+    u.searchParams.delete('key');
+    history.replaceState(null,'',u.pathname + (u.search||'') + u.hash);
+    return k;
+  }
+  return localStorage.getItem('proxy_key') || '';
+})();
+
+let authPrompted = false;
+function afetch(url, opt){
+  opt = opt || {};
+  opt.headers = Object.assign({}, opt.headers,
+    ACCESS ? {'Authorization': 'Bearer ' + ACCESS} : {});
+  return fetch(url, opt).then(r=>{
+    if(r.status === 401){
+      ACCESS = ''; localStorage.removeItem('proxy_key');
+      if(!authPrompted){
+        authPrompted = true;
+        const k = prompt('该代理启用了访问鉴权, 请输入访问口令:');
+        if(k){ ACCESS = k.trim(); localStorage.setItem('proxy_key', ACCESS);
+               authPrompted = false; return afetch(url, opt); }
+      }
+    }
+    return r;
+  });
+}
+
 function q(){ return {
   hours: document.getElementById('f-hours').value,
   model: document.getElementById('f-model').value,
@@ -1529,7 +1614,7 @@ function q(){ return {
 
 async function loadModels(){
   try{
-    const ms = await fetch('/api/models').then(r=>r.json());
+    const ms = await afetch('/api/models').then(r=>r.json());
     modelList = ms;
     const sel = document.getElementById('f-model');
     const cur = sel.value;
@@ -1545,9 +1630,9 @@ async function tick(){
   try{
     const qs = `hours=${hours}&model=${encodeURIComponent(model)}`;
     const [s,b,r] = await Promise.all([
-      fetch('/api/summary?'+qs).then(x=>x.json()),
-      fetch('/api/breakdown?hours='+hours).then(x=>x.json()),
-      fetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`).then(x=>x.json())
+      afetch('/api/summary?'+qs).then(x=>x.json()),
+      afetch('/api/breakdown?hours='+hours).then(x=>x.json()),
+      afetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`).then(x=>x.json())
     ]);
     document.getElementById('dot').classList.add('on');
     document.getElementById('meta').textContent =
@@ -1652,7 +1737,7 @@ document.getElementById('btn-csv').onclick=()=>{
   const {hours}=q(); location.href='/api/export.csv?hours='+hours; };
 document.getElementById('btn-sync').onclick=async()=>{
   const b=document.getElementById('btn-sync'); b.textContent='同步中…'; b.disabled=true;
-  try{ const r=await fetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
+  try{ const r=await afetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
        b.textContent = r.ok ? `已同步 ${r.count}` : '同步失败'; await loadModels(); }
   catch(e){ b.textContent='同步失败'; }
   setTimeout(()=>{b.textContent='同步模型目录';b.disabled=false;},1500); };
@@ -1671,6 +1756,8 @@ setInterval(tick, 1000);
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     api_key = ""
+    # 下游鉴权白名单。空 = 不启用 (默认), 保持老行为。
+    access_keys: list = []
     registry: SessionRegistry | None = None
     store: Store | None = None
     catalog: ModelCatalog | None = None
@@ -1785,6 +1872,34 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code: int, msg: str, typ: str = "proxy_error"):
         self._json(code, {"error": {"type": typ, "message": msg}})
 
+    # -- 鉴权入口 -------------------------------------------------
+    def _credentials(self):
+        """解析这次请求的 (上游 key, caller, 错误)。
+
+        两个概念必须分清, 否则会把访问密码当上游 key 发出去:
+          访问凭据 —— "你能不能使用这个代理" (PROXY_ACCESS_KEYS 白名单)
+          上游 key —— "这次请求花谁的额度"
+
+        未启用鉴权时, 两者共用 Authorization, 行为与旧版完全一致。
+        启用鉴权后, Authorization 变成访问凭据, 上游 key 改由
+        X-Upstream-Key 指定; 不指定就用服务端默认 key。
+        这样"服务端配了 key + 要求下游鉴权"和"下游自带自己的 key"
+        两个需求不会互相踩。
+        """
+        auth = self.headers.get("Authorization", "")
+        up_hdr = self.headers.get("X-Upstream-Key", "")
+
+        if not self.access_keys:
+            # 未启用鉴权: 老行为, Authorization 就是上游 key
+            return resolve_credentials(up_hdr or auth, self.api_key)
+
+        err = check_downstream_auth(auth, self.access_keys)
+        if err:
+            return "", "anonymous", err
+        # 鉴权通过。上游 key 只认 X-Upstream-Key 或服务端默认值,
+        # 绝不回退到 Authorization —— 那是访问密码, 不是上游 key。
+        return resolve_credentials(up_hdr, self.api_key)
+
     @staticmethod
     def _qs(path: str) -> dict:
         if "?" not in path:
@@ -1802,6 +1917,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         qs = self._qs(self.path)
+
+        # /api/* 受访问鉴权保护。/ 和 /index.html 放行 —— 那只是静态页面,
+        # 不含数据; 如果连页面都 401, 浏览器就没有机会弹出输入口令的框了。
+        # /health 也不保护: 它是存活探针, 反代和监控要能直接打。
+        if path.startswith("/api/") and self.access_keys:
+            aerr = check_downstream_auth(
+                self.headers.get("Authorization", ""), self.access_keys)
+            if aerr:
+                self._err(401, aerr, "authentication_error")
+                return
 
         if path in ("/", "/index.html"):
             self._send(200, DASHBOARD.encode(), "text/html; charset=utf-8")
@@ -1856,10 +1981,17 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/v1/models"):
-            # 模型列表同样接受下游 key。没有可用 key 时退化为本地缓存目录,
+            # 先过访问鉴权。口令错就直接 401 —— 否则未授权的人虽然拿不到
+            # 上游数据, 却能读走本地缓存的模型目录, 等于泄露了一份账户信息。
+            if self.access_keys:
+                aerr = check_downstream_auth(
+                    self.headers.get("Authorization", ""), self.access_keys)
+                if aerr:
+                    self._err(401, aerr, "authentication_error")
+                    return
+            # 鉴权通过后再谈上游 key。没有可用 key 时退化为本地缓存目录,
             # 这样客户端在没配 key 时也能先看到模型再决定用哪个 (而不是直接 401)。
-            mk, _caller, _err = resolve_credentials(
-                self.headers.get("Authorization", ""), self.api_key)
+            mk, _caller, _err = self._credentials()
             if mk:
                 try:
                     req = urllib.request.Request(UPSTREAM_MODELS, headers={
@@ -1903,10 +2035,9 @@ class Handler(BaseHTTPRequestHandler):
             self._err(400, "body must be a JSON object", "invalid_request_error")
             return
 
-        # 凭据: 下游自带优先, 否则用服务端默认。每个请求独立解析,
-        # 不放全局状态 —— 否则并发时 A 的 key 会被 B 用掉。
-        up_key, caller, key_err = resolve_credentials(
-            self.headers.get("Authorization", ""), self.api_key)
+        # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
+        # 每个请求独立解析, 不放全局状态 —— 否则并发时 A 的 key 会被 B 用掉。
+        up_key, caller, key_err = self._credentials()
         if not up_key:
             self._err(401, key_err, "authentication_error")
             return
@@ -2260,6 +2391,12 @@ def main():
     ap.add_argument("--no-sync", action="store_true", help="启动时不拉模型目录")
     ap.add_argument("--require-key", action="store_true",
                     help="要求客户端必须自带 API Key (忽略服务端默认 key)")
+    ap.add_argument("--access-key", action="append", default=None,
+                    metavar="KEY",
+                    help="启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY。"
+                         "可重复指定多个。默认不启用")
+    ap.add_argument("--public", action="store_true",
+                    help="显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
     ap.add_argument("--debug", action="store_true")
     ap.add_argument("--log-file", default=os.environ.get("PROXY_LOG", ""),
                     help="缓存诊断日志落盘路径 (默认不落盘, 只输出到控制台)")
@@ -2271,12 +2408,48 @@ def main():
     key = os.environ.get("OPENCODE_API_KEY", "").strip()
     if args.require_key:
         key = ""      # 强制走下游自带 key 分支
+
+    # 下游访问鉴权: 命令行 > 环境变量 > 默认关闭。
+    # 默认关闭是为了让升级不改变既有行为; 但绑到非本地地址时应主动开启,
+    # 否则任何能访问端口的人都能用你的默认 key 花你的额度。
+    # 必须在下面的提示之前解析 —— 提示文案要依赖它。
+    if args.public:
+        access_keys = []
+    elif args.access_key:
+        access_keys = _parse_key_list(",".join(args.access_key))
+    else:
+        access_keys = _parse_key_list(os.environ.get("PROXY_ACCESS_KEYS", ""))
+
     if not key:
         print("[proxy] 未配置 OPENCODE_API_KEY: 仅接受下游自带 API Key")
-        print("[proxy]   客户端需在 Authorization: Bearer <key> 里提供")
+        if access_keys:
+            print("[proxy]   上游 key 走 X-Upstream-Key 请求头")
+        else:
+            print("[proxy]   客户端需在 Authorization: Bearer <key> 里提供")
     else:
         print("[proxy] 已配置默认 key: 下游未提供 key 时使用它; "
               "提供了则优先用下游的")
+
+    loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if access_keys:
+        print(f"[proxy] 下游访问鉴权: 已开启 ({len(access_keys)} 个口令)")
+        if key:
+            print("[proxy]   客户端 Authorization = 访问口令, "
+                  "上游 key 用 X-Upstream-Key 另给 (不给则用服务端默认)")
+        else:
+            print("[proxy]   客户端 Authorization = 访问口令, "
+                  "上游 key 用 X-Upstream-Key 提供")
+    else:
+        if args.require_key:
+            print("[proxy] 下游访问鉴权: 未开启 (但要求下游自带上游 key)")
+        elif key and not loopback:
+            print("[proxy] !! 警告: 监听地址是 " + args.host +
+                  ", 且未启用下游访问鉴权")
+            print("[proxy] !! 任何能访问此端口的人都会用你的默认 key 花你的额度")
+            print("[proxy] !! 建议加 --access-key <口令> "
+                  "或设置 PROXY_ACCESS_KEYS")
+        elif not key:
+            print("[proxy] 下游访问鉴权: 未开启")
 
     store = Store(args.db)
     store.mark_stale()
@@ -2290,6 +2463,7 @@ def main():
            "off": OffRegistry}[args.session_mode]
 
     Handler.api_key = key
+    Handler.access_keys = access_keys
     Handler.debug = args.debug
     Handler.store = store
     Handler.catalog = catalog

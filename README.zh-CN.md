@@ -146,6 +146,67 @@ python3 proxy.py --require-key
 这样即使服务端配了 key，没带 key 的请求也会一律 `401`。
 机器是多人的、或者端口别人能访问时，建议开这个。
 
+### 可选：给代理本身加访问鉴权
+
+`--require-key` 解决的是"谁付钱"，**不是**"谁能进来"。
+一旦服务端自己配了 key，这两件事就是两个问题。
+
+如果 `OPENCODE_API_KEY` 配了值，而监听地址又不是 localhost
+（`--host 0.0.0.0`），那么**任何能访问这个端口的人都在花你的额度** ——
+代理前面没有任何鉴权。这时把访问开关打开：
+
+```bash
+python3 proxy.py --access-key my-secret-token
+# 等价地：
+PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
+```
+
+之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。
+支持多个口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。
+口令错误或缺失返回 `401`，并在消息里说明原因。
+
+**开启鉴权后，`Authorization` 的含义就变了。** 这是唯一需要记牢的一点：
+
+| | 未开启鉴权（默认） | 已开启鉴权 |
+|---|---|---|
+| `Authorization` | 上游 API Key | **访问口令** |
+| `X-Upstream-Key` | — | 上游 API Key（可选） |
+| 实际使用的上游 key | 下游的，否则服务端的 | `X-Upstream-Key`，否则服务端的 |
+
+两者刻意分开。如果开启鉴权后还把 `Authorization` 当上游 key 用，
+代理就会把你的访问口令转发给第三方，真实请求也会以一个莫名其妙的
+`401` 失败。开启鉴权时，口令只在本机比对，绝不出网。
+
+这也让"要求鉴权"和"下游自带 key"能同时成立：
+
+```bash
+# 代理端：开启鉴权，不配服务端 key
+python3 proxy.py --access-key team-secret
+
+# 客户端：口令 + 自己的上游 key
+curl -H "Authorization: Bearer team-secret" \
+     -H "X-Upstream-Key: oc_sk_client_own" \
+     http://127.0.0.1:8787/v1/chat/completions
+```
+
+哪些入口受保护：
+
+| 路径 | 是否鉴权 |
+|---|---|
+| `/v1/chat/completions` | 是 |
+| `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
+| `/api/*`（面板数据） | 是 |
+| `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
+| `/health` | 否 —— 反代和监控的存活探针 |
+
+首次打开面板时用 `http://127.0.0.1:8787/?key=my-secret-token`，
+它会把口令存进 `localStorage` 并把它从地址栏清掉。
+
+`--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env`
+可以给需要鉴权的部署带口令，同时你本地不开。
+
+默认是关闭的，升级不改变既有行为。
+
 ---
 
 ## 客户端配置
@@ -319,11 +380,14 @@ python proxy.py [选项]
   --no-strip            指纹中不归一化易变文本
   --no-sync             启动时不拉模型目录
   --require-key         只接受下游自带 key, 忽略服务端默认 key
+  --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
+  --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --debug               输出详细错误
 ```
 
-环境变量：`OPENCODE_API_KEY`（**可选**）、`PORT`、`METRICS_DB`、`PROXY_LOG`、
-`OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS`。
+环境变量：`OPENCODE_API_KEY`（**可选**）、`PROXY_ACCESS_KEYS`（可选）、
+`PORT`、`METRICS_DB`、`PROXY_LOG`、`OPENCODE_UPSTREAM`、
+`OPENCODE_UPSTREAM_MODELS`。
 
 ---
 
@@ -377,22 +441,28 @@ python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
 
 ### CI 跑的那几个脚本，本地也能跑
 
-CI 在 Linux / macOS / Windows 上分别用 Python 3.8 和 3.12 跑下面三个脚本。
+CI 在 Linux / macOS / Windows 上跑下面四个脚本。
 你也可以直接跑 —— 都不需要 key，也不联网：
 
 ```bash
 python scripts/ci_stdlib_only.py          # 全项目不引入任何第三方库
 python scripts/ci_e2e_cache.py            # 自己拉起两个 mock，断言缓存复用
+python scripts/ci_access_key.py           # 访问鉴权的组合矩阵
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 ```
 
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，
 结束时无条件清理进程。第二轮没拿到 cached token 就以非零码退出。
 
+`ci_access_key.py` 覆盖鉴权矩阵：未开启（旧行为）、开启且有服务端 key、
+开启且无服务端 key、`PROXY_ACCESS_KEYS` 配多个口令、`--public` 覆盖它，
+以及哪些入口受保护。它同时断言访问口令绝不会被当成上游 key。
+
 > Python 3.8 支持不是写着好看的。`dict[str, int]` 这类注解在 3.8 上会在
 > **定义函数时**就抛 `TypeError`，所以用到它们的文件都带了
 > `from __future__ import annotations`。CI 会在缺失时直接失败，
-> 而不是留给 3.8 用户去踩。
+> 而不是留给 3.8 用户去踩。3.8 那条腿固定在 `ubuntu-22.04` ——
+> 更新的 Ubuntu runner 已经不再提供这个版本。
 
 ---
 
@@ -404,10 +474,14 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
   即使 `metrics.db` 泄露也不含凭据。
 - **`.env` 已被 git 忽略**，`*.db`、`*.log` 同理，请不要提交。
 - **默认只绑 `127.0.0.1`**，同网段的机器访问不到。如果把 `--host` 改成
-  `0.0.0.0`，等于公开了一个花你钱的接口 —— 而且代理**自身没有认证**，
-  **任何能连上端口的人都能用你的服务端 key**。请自己在前面加带鉴权的反向
-  代理，或者用 `--require-key` 启动。
-- 代理**本身没有认证**。对本地工具来说这是刻意设计，它不是公网网关。
+  `0.0.0.0`，等于公开了一个花你钱的接口 —— 请先把 `--access-key`
+  （或 `PROXY_ACCESS_KEYS`）设上。当"配了服务端 key + 监听地址不是回环 +
+  未开启鉴权"三者同时成立时，代理会在启动时明确告警。
+- **访问鉴权默认关闭。** 对本地工具来说这是刻意的，也保证了升级不改行为。
+  开启后口令只在本机用 `hmac.compare_digest` 比对，绝不会转发给上游。
+- **它不是一套完整的认证系统。** 只是一个共享口令白名单：没有账号体系、
+  没有过期、没有限流、没有锁定，比对的是你手工维护的一串明文。
+  真要公网部署，请在前面放一个真正做认证的反向代理，代理本身留在回环上。
 - 如果 key 泄露了，立刻去 OpenCode 吊销。**一旦进过 git 历史，即使后来删掉
   也要当作已泄露处理。**
 
