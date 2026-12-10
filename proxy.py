@@ -2015,6 +2015,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self.path.split("?", 1)[0]
 
+        # /api/* 与 GET 侧同样受访问鉴权保护。这个分支必须放在
+        # sync-models 之前 —— 否则未授权的人也能触发一次上游同步,
+        # 既泄露账户信息, 又消耗额度。
+        if path.startswith("/api/") and self.access_keys:
+            aerr = check_downstream_auth(
+                self.headers.get("Authorization", ""), self.access_keys)
+            if aerr:
+                self._err(401, aerr, "authentication_error")
+                return
+
         if path == "/api/sync-models":
             n = self.catalog.sync()
             self._json(200, {"ok": n > 0, "count": n, "error": self.catalog.last_error})

@@ -57,9 +57,10 @@ def wait_http(url, timeout=40.0):
     return False
 
 
-def post(url, headers):
-    body = json.dumps({"model": "mock-m", "stream": False,
-                       "messages": [{"role": "user", "content": "hi"}]}).encode()
+def post(url, headers, payload=None):
+    body = json.dumps(payload if payload is not None else {
+        "model": "mock-m", "stream": False,
+        "messages": [{"role": "user", "content": "hi"}]}).encode()
     req = urllib.request.Request(
         url, data=body,
         headers=dict({"Content-Type": "application/json"}, **headers))
@@ -199,6 +200,13 @@ def main():
             check("/v1/models with key", 200,
                   get(base + "/v1/models",
                       {"Authorization": "Bearer " + ACCESS}))
+            # POST /api/* must be gated too — otherwise anyone can trigger an
+            # upstream catalog sync, which leaks account info and spends quota.
+            check("POST /api/sync-models without key", 401,
+                  post(base + "/api/sync-models", {}, {}))
+            check("POST /api/sync-models with key", 200,
+                  post(base + "/api/sync-models",
+                       {"Authorization": "Bearer " + ACCESS}, {}))
 
         scenario("endpoint surface", {}, ["--access-key", ACCESS], s6)
     finally:
