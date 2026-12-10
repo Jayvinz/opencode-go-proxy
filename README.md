@@ -393,6 +393,59 @@ Severity levels:
 | `ok` | cache reused |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
+### Log modes: prod and debug
+
+The default is **prod** — only the distilled conclusions: one `[CACHE]` line per
+turn, plus warnings and errors. A week of uptime is still one file of a few
+thousand lines, and `grep MISS!` tells you which turns went wrong.
+
+Switch to **debug** when you need to know *which stage* is slow:
+
+```bash
+python3 proxy.py --log-mode debug --log-file app.log
+```
+
+```
+[REQ ] e1b3247918 gpt-x stream=1 msgs=2 chars=9734 mod=text sid=ses_650b327985cc63 match=0 caller=default prep=0.7ms
+[UP  ] e1b3247918 status=200 hdr=1.7ms acq=0.0ms conn=reuse
+[TIME] e1b3247918 prep=0.7 acq=0.0 hdr=1.7 ttft=1.8 gen=812.4 total=815.0ms | in=6410 cached=5760 out=142 decode=174.8tok/s
+```
+
+`[TIME]` splits a request into five stages, because "it took 8 seconds" cannot
+be acted on:
+
+| Stage | Meaning | What a large value implies |
+|---|---|---|
+| `prep` | read body, parse JSON, identify session, compare cache, serialize | serializing images/long text, or fingerprint comparison degrading |
+| `acq` | take a connection from the pool | `conn=new` plus a large number = a TLS handshake on every request |
+| `hdr` | handed to upstream → response headers arrive | upstream queuing or prefill — not your problem |
+| `ttft` | → first token with content | a wide gap after `hdr` means upstream is dribbling |
+| `gen` | `ttft` → end of stream | pure decode time, used to compute `decode` throughput |
+
+A leading `~` on `decode` marks a **non-streaming** request: there is no real
+first-token instant to measure, so the total duration is used as an
+approximation and the number reads low (it includes upstream queuing). It does
+not mean decoding stalled.
+
+### Log rotation
+
+```bash
+python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
+```
+
+At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
+oldest beyond that is deleted — total footprint around `8MB × 4`. This is a
+long-lived process; without a ceiling the file grows until the disk is full,
+and a full disk also blocks SQLite, which takes the whole proxy down.
+
+- `--log-max-mb 0` disables the ceiling (not recommended for long runs)
+- `--log-backups 0` keeps no archive and truncates the current file instead
+
+Rotation and writes happen under the same lock, so concurrent streaming
+requests never produce half-lines. The file is opened in append mode on
+startup — a restart does **not** truncate it, because the pre-restart context
+is the most valuable part.
+
 ### Offline report
 
 ```bash
@@ -433,7 +486,10 @@ python proxy.py [options]
   --require-key         require client-supplied keys, ignore the server's
   --access-key KEY      gate the proxy behind an access password (repeatable)
   --public              force the access gate off, overriding PROXY_ACCESS_KEYS
-  --debug               verbose error output
+  --log-mode MODE       prod | debug                   (default prod)
+  --log-max-mb N        max size per log file, in MB   (default 8, 0 = no limit)
+  --log-backups N       rotated copies to keep         (default 3, 0 = truncate)
+  --debug               same as --log-mode debug
 ```
 
 Environment: `OPENCODE_API_KEY` (**optional**), `PROXY_ACCESS_KEYS` (optional),

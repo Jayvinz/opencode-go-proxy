@@ -74,6 +74,118 @@ UA = "workbuddy-local-bridge/4.1"
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.db")
 
 
+# ================================================================ 日志
+
+# 控制台输出的互斥锁。流式请求是并发的, 两个线程同时 write 会让
+# 各自的半行互相穿插。文件侧由 RotatingLog 内部的锁负责。
+_LOG_LOCK = threading.Lock()
+
+
+class RotatingLog:
+    """大小上限 + 份数上限的日志文件。
+
+    为什么不用 logging.handlers.RotatingFileHandler:
+        那个类是为单线程设计的, 多线程同时写会交错。这里是
+        ThreadingHTTPServer, 每条日志都来自不同线程, 直接套用会出现
+        半行拼接。这里用一把锁把"判断大小 -> 轮转 -> 写入"整个串起来。
+
+    轮转策略: 达到 max_bytes 时, app.log -> app.log.1 -> app.log.2 ...
+    超出的最旧一份直接删除。总占用上限约 max_bytes * (backups + 1)。
+
+    为什么必须有上限: 这个代理是常驻进程, 用户会连着挂几天。一轮对话
+    产生一行诊断日志, 加上 debug 模式下的逐阶段耗时, 不设上限会一直长,
+    直到把磁盘写满 —— 而写满磁盘的后果是 SQLite 也写不进去。
+    """
+
+    def __init__(self, path: str, max_bytes: int = 8 << 20,
+                 backups: int = 3, echo=None):
+        self.path = path
+        self.max_bytes = max(0, int(max_bytes))
+        self.backups = max(0, int(backups))
+        self._lock = threading.Lock()
+        self._fh = None
+        self._size = 0
+        self.rotations = 0
+        self._open()
+        # 控制台同步输出. 传 None 表示只落文件。
+        self.echo = echo
+
+    def _open(self):
+        # 以追加方式打开, 并记录当前大小 —— 进程重启不该把已有日志截断,
+        # 否则"重启前的现场"就丢了。
+        self._fh = open(self.path, "a", encoding="utf-8", buffering=1)
+        try:
+            self._size = os.path.getsize(self.path)
+        except OSError:
+            self._size = 0
+
+    def _rotate(self):
+        """把当前文件挪成 .1, 旧的 .1 变 .2, 依次类推。"""
+        try:
+            self._fh.close()
+        except Exception:
+            pass
+        # 从最旧的开始, 先删再加, 避免中间状态占额外空间
+        oldest = f"{self.path}.{self.backups}"
+        if self.backups > 0 and os.path.exists(oldest):
+            try:
+                os.remove(oldest)
+            except OSError:
+                pass
+        for i in range(self.backups - 1, 0, -1):
+            src = f"{self.path}.{i}"
+            dst = f"{self.path}.{i + 1}"
+            if os.path.exists(src):
+                try:
+                    os.replace(src, dst)
+                except OSError:
+                    pass
+        if self.backups > 0:
+            try:
+                os.replace(self.path, f"{self.path}.1")
+            except OSError:
+                pass
+        else:
+            # 不留备份 = 直接清空
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+        self.rotations += 1
+        self._open()
+
+    def write(self, text: str):
+        """写一行 (自带换行)。任何异常都不能影响请求。"""
+        line = text if text.endswith("\n") else text + "\n"
+        if self.echo is not None:
+            try:
+                self.echo(text)
+            except Exception:
+                pass
+        if self._fh is None:
+            return
+        with self._lock:
+            try:
+                if self.max_bytes and self._size + len(line.encode(
+                        "utf-8", "replace")) > self.max_bytes:
+                    self._rotate()
+                self._fh.write(line)
+                self._fh.flush()
+                self._size += len(line.encode("utf-8", "replace"))
+            except Exception:
+                pass
+
+    def close(self):
+        with self._lock:
+            try:
+                if self._fh is not None:
+                    self._fh.close()
+            except Exception:
+                pass
+            self._fh = None
+
+
+
 # ================================================================ 上游凭据
 
 def _caller_of(auth_header: str) -> str:
@@ -120,6 +232,24 @@ def resolve_credentials(auth_header: str, default_key: str) -> tuple[str, str, s
 
 
 # ================================================================ 下游鉴权
+
+def _env_num(name: str, default: float) -> float:
+    """读一个数值型环境变量, 坏了就用默认值。
+
+    .env 是给人手写的, 写错是常态 (多一个空格、用了逗号做小数点)。
+    让 argparse 的 default 直接崩掉是最差的选择: 用户看到的是
+    "invalid float value" 而不是"你 .env 里那行错了"。这里静默回落,
+    启动横幅会把最终生效值打出来, 足够发现。
+    """
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"[proxy] {name}={raw!r} 不是数字, 忽略 (用默认 {default:g})")
+        return default
+
 
 def _parse_key_list(raw: str) -> list[str]:
     """把 PROXY_ACCESS_KEYS 拆成一组可接受的 key。
@@ -739,8 +869,11 @@ class UpstreamPool:
                 self.reused += 1
             # 归还回来的连接可能已被对端关闭, 发之前无法预检,
             # 由调用方在 send 失败时重试一次全新连接 (见 request())
+            c._from_pool = True
             return c
-        return self._new()
+        c = self._new()
+        c._from_pool = False
+        return c
 
     def release(self, c: http.client.HTTPConnection, ok: bool = True):
         if not ok:
@@ -1785,14 +1918,20 @@ class Handler(BaseHTTPRequestHandler):
             if self.debug:
                 sys.stderr.write(f"[proxy] handler 异常: {e!r}\n")
 
-    def _log_diag(self, diag, usage: dict, ttft, dur, status: int):
+    def _log_diag(self, diag, usage: dict, ttft, dur, status: int,
+                  timing: dict | None = None, rid: str = ""):
         """缓存诊断落日志。格式一行一条, 便于 grep 与事后统计。
 
         每行都带 verdict 标签, 直接回答"这轮为什么没命中":
           [CACHE] ok      sid=.. hit=92% prompt=1394 cached=1280 | cached 增长
           [CACHE] MISS!   sid=.. hit=0%  prompt=2399 cached=0    | 缓存从有到无
                           ^ 分叉@0 role=system '当前时间: 19:16…'
+
+        timing 只在 debug 模式下用到, 输出逐阶段耗时; prod 模式下这一整段
+        都不产生输出 (由 _emit 的 level 过滤掉)。
         """
+        if timing:
+            self._log_timing(rid, usage, ttft, dur, timing)
         if diag is None or self.cache_diag is None:
             return
         try:
@@ -1824,6 +1963,7 @@ class Handler(BaseHTTPRequestHandler):
             line += f"{d['diverge_reason']} "
         if d.get("sid_changed"):
             line += "[sid已变] "
+        # 结论行一律输出 (prod 也要): 这是复盘缓存的最低成本信息。
         self._emit(line + f"| {v}")
         # 只有确认是缓存被破坏时才额外打醒目告警。
         if severity == "alert":
@@ -1838,19 +1978,85 @@ class Handler(BaseHTTPRequestHandler):
                     self._emit("[CACHE] !!!! 首条即分叉: 整条前缀作废, "
                                "这是最坏情况")
 
-    def _emit(self, line: str):
-        """一条日志同时进 stdout 和日志文件。
+    def _log_timing(self, rid: str, usage: dict, ttft, dur, t: dict):
+        """debug 专用: 一个请求的耗时分解。
 
-        必须落文件: 用户会长时间挂着用 WorkBuddy, 控制台内容一滚就没了,
-        事后无法复盘"哪一轮缓存掉了"。写文件也让控制台窗口可以最小化。
+        为什么要分段而不是只报总时长:
+            总时长 8 秒可能是上游慢, 也可能是我们序列化了 3MB 的图片,
+            还可能是连接池没命中每次都在做 TLS 握手。三者修法完全不同,
+            只报总数等于没报。
+
+        各段含义 (依次累加, prep 之后是上游):
+            prep   读请求体 + JSON 解析 + 会话识别 + 缓存诊断比对 + 序列化
+            acq    从连接池取连接 (复用则接近 0, 新建含 TLS 握手)
+            hdr    prep 结束 -> 上游响应头到达, 含排队与上游 prefill
+            ttft   prep 结束 -> 第一个有内容的 token (流式; 非流式等于 hdr)
+            gen    ttft -> 流结束 (纯解码时间)
+            send   我们写回客户端的时间 (流式下与 gen 重叠, 取本次读循环)
+
+        decode 前面的 `~` 表示非流式: 那种情况下拿不到真实首字时刻,
+        只能用总耗时近似, 数值会偏低 (含上游排队)。
         """
-        sys.stdout.write(line + "\n")
-        sys.stdout.flush()
+        u = usage or {}
+        pt = u.get("prompt_tokens") or 0
+        # 注意字段名: 内部统一用 output_tokens (见 _usage_from_obj),
+        # 不是上游原始 JSON 里的 completion_tokens。
+        ct = u.get("output_tokens") or 0
+        cached = u.get("cached_tokens") or 0
+        gen = t.get("gen_ms")
+        # 非流式没有逐字输出, 无法把首字与生成拆开 (gen_ms 就是 undefined)。
+        # 用总耗时近似, 并在标签上写明, 避免把端到端吞吐当成纯解码速度。
+        approx = ""
+        if not gen or gen <= 0:
+            gen = dur
+            approx = "~"
+        # 解码速度: 只算纯生成阶段, 否则首字延迟会拉低这个数字,
+        # 让人误判上游吞吐。
+        tps = (ct / (gen / 1000.0)) if (gen and gen > 0 and ct) else 0.0
+        self._emit(
+            f"[TIME] {rid} "
+            f"prep={t.get('prep_ms', 0):.1f} "
+            f"acq={t.get('acq_ms', 0):.1f} "
+            f"hdr={t.get('hdr_ms', 0):.1f} "
+            f"ttft={(ttft if ttft is not None else -1):.1f} "
+            f"gen={(gen if gen is not None else -1):.1f} "
+            f"total={dur:.1f}ms "
+            f"| in={pt} cached={cached} out={ct} "
+            f"decode={approx}{tps:.1f}tok/s", level="debug")
+
+    def _emit(self, line: str, level: str = "info"):
+        """按级别输出日志。
+
+        两种模式:
+          prod (默认) —— 只留精炼日志: 每轮一行 [CACHE] 结论, 加上
+                        告警和错误。够复盘"哪轮缓存掉了", 不占空间。
+          debug       —— 加上逐请求的耗时分解 (排队/连接/首字/生成/下发)
+                        与上游状态, 用来定位"慢在哪一段"。
+
+        级别含义:
+          info  prod 也输出 —— 请求级结论、启动/退出
+          debug 仅 debug 输出 —— 逐阶段耗时、连接复用细节
+          warn  两种模式都输出 —— 值得看一眼但不一定是 bug
+          error 两种模式都输出 —— 失败
+
+        ERROR 无论什么模式都落盘: 排障时最需要的信息恰恰不能因为
+        "生产模式要精简"而被丢掉。
+        """
+        if level == "debug" and not self.debug:
+            return
         f = getattr(self, "log_file", None)
-        if f is not None:
+        # 同一把锁保证一行不被另一个线程的行切开 —— 并发流式请求下
+        # 没有锁的话日志会出现半行拼接, 事后根本没法读。
+        with _LOG_LOCK:
+            if f is not None:
+                try:
+                    f.write(f"{time.strftime('%m-%d %H:%M:%S')} {line}")
+                except Exception:
+                    pass
+            # 控制台: 生产模式下 debug 行已被上面的 return 挡掉
             try:
-                f.write(f"{time.strftime('%m-%d %H:%M:%S')} {line}\n")
-                f.flush()
+                sys.stdout.write(line + "\n")
+                sys.stdout.flush()
             except Exception:
                 pass
 
@@ -2045,6 +2251,13 @@ class Handler(BaseHTTPRequestHandler):
             self._err(400, "body must be a JSON object", "invalid_request_error")
             return
 
+        # 计时: t_prep 覆盖"收到请求 -> 准备发往上游"这一段 (读体 + 解析 +
+        # 会话识别 + 诊断比对 + 序列化)。它和上游耗时是两回事 —— 排查慢
+        # 请求时, 先要区分"慢在我们自己"还是"慢在上游"。debug 模式下
+        # 会把它拆开打到日志里。
+        t_start = time.perf_counter()
+        t_after_parse = t_start
+
         # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
         # 每个请求独立解析, 不放全局状态 —— 否则并发时 A 的 key 会被 B 用掉。
         up_key, caller, key_err = self._credentials()
@@ -2093,10 +2306,17 @@ class Handler(BaseHTTPRequestHandler):
                                  audio_count=mod["audio"], video_count=mod["video"],
                                  modalities=mod["modalities"], caller=caller)
         t0 = time.perf_counter()
+        # 我们自己的准备耗时。正常应在个位数毫秒; 如果它涨到几十毫秒,
+        # 瓶颈在序列化或 SQLite, 不在上游。
+        prep_ms = (t0 - t_start) * 1000
 
         if self.debug:
-            sys.stderr.write(f"[proxy] {model} stream={stream} mod={mod['modalities']} "
-                             f"sid={sid[:18]}.. match={mlen} caller={caller}\n")
+            self._emit(
+                f"[REQ ] {rid} {model} stream={int(stream)} "
+                f"msgs={len(body.get('messages') or [])} "
+                f"chars={len(raw)} mod={mod['modalities']} "
+                f"sid={sid[:18]} match={mlen} caller={caller} "
+                f"prep={prep_ms:.1f}ms", level="debug")
 
         headers = {
             "Authorization": f"Bearer {up_key}",
@@ -2122,7 +2342,12 @@ class Handler(BaseHTTPRequestHandler):
         resp = None
         last_err = None
         for attempt in (0, 1):
+            t_acq = time.perf_counter()
             c = self.pool.acquire()
+            acq_ms = (time.perf_counter() - t_acq) * 1000
+            # 本次拿到的到底是复用的连接还是新建的 —— 累计计数器回答不了
+            # 这个问题, 而"每次都新建"正是 TLS 握手 370ms 的来源。
+            was_reused = getattr(c, "_from_pool", False)
             sent = False
             try:
                 c.request("POST", self.pool.path, body=payload, headers=headers)
@@ -2162,6 +2387,19 @@ class Handler(BaseHTTPRequestHandler):
         status = resp.status
         ctype = resp.headers.get("Content-Type", "application/json")
 
+        # 上游响应头到达的时刻: 从 t0 到这里是"排队 + 连接 + 等上游想清楚"。
+        # 这一段通常占首字延迟的绝大部分, 也是唯一能区分
+        # "上游慢" 和 "我们慢" 的分界线。
+        t_headers = time.perf_counter()
+        hdr_ms = (t_headers - t0) * 1000
+        # 逐阶段耗时, 只有 debug 模式会真的输出 (见 _emit 的 level 过滤)
+        timing = {"prep_ms": prep_ms, "acq_ms": acq_ms, "hdr_ms": hdr_ms}
+        if self.debug:
+            self._emit(
+                f"[UP  ] {rid} status={status} hdr={hdr_ms:.1f}ms "
+                f"acq={acq_ms:.1f}ms conn={'reuse' if was_reused else 'new'}",
+                level="debug")
+
         # 非 2xx: 上游错误体通常是 JSON, 读完整个 body 后连接可复用
         if not (200 <= status < 300):
             try:
@@ -2189,7 +2427,8 @@ class Handler(BaseHTTPRequestHandler):
             #       这是非流式唯一可解释的吞吐 (端到端), 会略低于流式纯解码速度。
             self.store.finish(rowid, status=status, duration_ms=el, ttft_ms=el,
                               gen_ms=el, **usage)
-            self._log_diag(diag, usage, el, el, status)
+            self._log_diag(diag, usage, el, el, status,
+                            timing=timing, rid=rid)
             self._send(200, data, ctype or "application/json")
             return
 
@@ -2237,7 +2476,9 @@ class Handler(BaseHTTPRequestHandler):
             usage = _scan_usage(tail)
             self.store.finish(rowid, status=status, duration_ms=end_ms,
                               ttft_ms=ttft, gen_ms=max(gen, 1.0), **usage)
-            self._log_diag(diag, usage, ttft, end_ms, status)
+            timing["gen_ms"] = max(gen, 1.0)
+            self._log_diag(diag, usage, ttft, end_ms, status,
+                            timing=timing, rid=rid)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # Windows 上客户端中途关连接抛的是 ConnectionAbortedError
             # (WinError 10053), 它不在上面的元组里就会落到通用分支,
@@ -2407,10 +2648,27 @@ def main():
                          "可重复指定多个。默认不启用")
     ap.add_argument("--public", action="store_true",
                     help="显式关闭下游访问鉴权 (覆盖 PROXY_ACCESS_KEYS)")
-    ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--log-mode", choices=["prod", "debug"],
+                    default=os.environ.get("PROXY_LOG_MODE", "prod"),
+                    help="日志详细程度: prod 只留精炼结论 (默认), "
+                         "debug 加逐阶段耗时")
+    ap.add_argument("--debug", action="store_true",
+                    help="等同 --log-mode debug")
     ap.add_argument("--log-file", default=os.environ.get("PROXY_LOG", ""),
-                    help="缓存诊断日志落盘路径 (默认不落盘, 只输出到控制台)")
+                    help="日志落盘路径 (默认不落盘, 只输出到控制台)")
+    ap.add_argument("--log-max-mb", type=float,
+                    default=_env_num("PROXY_LOG_MAX_MB", 8.0),
+                    metavar="N",
+                    help="单个日志文件大小上限, 单位 MB (默认 8, 0 表示不限)")
+    ap.add_argument("--log-backups", type=int,
+                    default=int(_env_num("PROXY_LOG_BACKUPS", 3)),
+                    metavar="N",
+                    help="轮转保留份数 (默认 3, 0 表示不保留直接清空)")
     args = ap.parse_args()
+
+    # --debug 是 --log-mode debug 的简写, 保留兼容性。
+    if args.debug:
+        args.log_mode = "debug"
 
     # key 是可选的: 不配也能启动, 此时完全依赖下游自带 key。
     # 这样同一个代理既能单机自用 (配一个默认 key 省事), 也能给多人共用
@@ -2474,18 +2732,24 @@ def main():
 
     Handler.api_key = key
     Handler.access_keys = access_keys
-    Handler.debug = args.debug
+    # --log-mode debug 也要打开逐阶段耗时输出, 不能只看 --debug。
+    Handler.debug = (args.log_mode == "debug")
     Handler.store = store
     Handler.catalog = catalog
     Handler.pool = UpstreamPool(UPSTREAM)
     Handler.cache_diag = CacheDiag()
     Handler.registry = cls(max_entries=args.max_sessions, strip=not args.no_strip)
 
-    # 诊断日志落文件: 长时间挂着运行时, 控制台内容会被刷掉, 事后无法复盘。
+    # 日志落文件: 长时间挂着运行时, 控制台内容会被刷掉, 事后无法复盘。
+    # RotatingLog 带大小上限与轮转 —— 常驻进程不设上限会一直长到写满磁盘,
+    # 而磁盘满了 SQLite 也写不进去, 整个代理就废了。
     Handler.log_file = None
     if args.log_file:
         try:
-            Handler.log_file = open(args.log_file, "a", encoding="utf-8", buffering=1)
+            Handler.log_file = RotatingLog(
+                args.log_file,
+                max_bytes=int(args.log_max_mb * (1 << 20)),
+                backups=args.log_backups)
         except Exception as e:
             print(f"[proxy] 日志文件打开失败, 仅输出到控制台: {e}")
 
@@ -2494,23 +2758,28 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
 
     base = f"http://{args.host}:{args.port}"
+    if Handler.log_file is not None:
+        log_desc = (f"{args.log_file} "
+                    f"({args.log_max_mb:g}MB x {args.log_backups + 1})")
+    else:
+        log_desc = "(仅控制台)"
     banner = [
-        f"[proxy] 监听     {base}   (v4 / sqlite)",
+        f"[proxy] 监听     {base}   (v5 / sqlite)",
         f"[proxy] 面板     {base}/",
         f"[proxy] 数据库   {args.db}",
         f"[proxy] 会话     mode={args.session_mode} max={args.max_sessions}",
         f"[proxy] 模型地址 {base}/v1/chat/completions",
+        f"[proxy] 日志     {args.log_mode} -> {log_desc}",
         f"[proxy] 缓存诊断 已开启"
-        + (f" -> {args.log_file}" if Handler.log_file else " (仅控制台)"),
+        + ("  (debug: 含逐阶段耗时)" if args.log_mode == "debug" else ""),
     ]
     for b in banner:
         print(b)
-    if Handler.log_file:
+    if Handler.log_file is not None:
         # 启动分隔线: 长时间运行时能看出"这里是哪次重启之后的数据"
         Handler.log_file.write(
             f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} 启动 "
-            f"port={args.port} db={args.db} =====\n")
-        Handler.log_file.flush()
+            f"port={args.port} db={args.db} mode={args.log_mode} =====\n")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

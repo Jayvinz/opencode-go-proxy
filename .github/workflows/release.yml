@@ -34,6 +34,8 @@ jobs:
         run: python scripts/ci_e2e_cache.py
       - name: Access gating
         run: python scripts/ci_access_key.py
+      - name: Log levels and rotation
+        run: python scripts/ci_logging.py
       - name: Autostart definitions
         run: python scripts/ci_autostart.py
 

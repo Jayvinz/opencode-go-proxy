@@ -374,6 +374,52 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `ok` | 缓存正常复用 |
 | `MISS!` | 缓存掉了或被破坏 —— 这是真问题，并附上肇事的那条消息 |
 
+### 日志模式：prod 与 debug
+
+默认是 **prod** —— 只留精炼结论：每轮一行 `[CACHE]`，加上告警和错误。
+挂一周也只有一个文件、几千行，`grep MISS!` 就能复盘。
+
+排查"慢在哪一段"时切到 **debug**，会多出三类行：
+
+```bash
+python3 proxy.py --log-mode debug --log-file app.log
+```
+
+```
+[REQ ] e1b3247918 gpt-x stream=1 msgs=2 chars=9734 mod=text sid=ses_650b327985cc63 match=0 caller=default prep=0.7ms
+[UP  ] e1b3247918 status=200 hdr=1.7ms acq=0.0ms conn=reuse
+[TIME] e1b3247918 prep=0.7 acq=0.0 hdr=1.7 ttft=1.8 gen=812.4 total=815.0ms | in=6410 cached=5760 out=142 decode=174.8tok/s
+```
+
+`[TIME]` 把一次请求拆成五段，因为"总耗时 8 秒"无法定位：
+
+| 段 | 含义 | 大了说明什么 |
+|---|---|---|
+| `prep` | 读请求体、JSON 解析、会话识别、缓存比对、序列化 | 图片/长文本序列化开销，或指纹比对退化 |
+| `acq` | 从连接池取连接 | `conn=new` 且数值大 = 每次都在重新 TLS 握手 |
+| `hdr` | 交给上游 → 上游响应头到达 | 上游排队或 prefill 慢，不是你的问题 |
+| `ttft` | → 第一个有内容的 token | 与 `hdr` 差距大说明上游在慢慢吐字 |
+| `gen` | `ttft` → 流结束 | 纯解码时间，用来算 `decode` 吞吐 |
+
+`decode` 前面的 `~` 表示**非流式**请求：那种情况下拿不到真实首字时刻，
+只能用总耗时近似，数值会偏低（含上游排队）。别把它当成解码卡死。
+
+### 日志轮转
+
+```bash
+python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
+```
+
+达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
+总占用上限约 `8MB × 4`。这是常驻进程，不设上限会一直长到写满磁盘 ——
+而写满磁盘的后果是 SQLite 也写不进去，等于整个代理失效。
+
+- `--log-max-mb 0` 表示不限（不建议长期这样跑）
+- `--log-backups 0` 表示不留备份，直接清空当前文件
+
+轮转与写入在同一把锁里完成，多线程/并发流式请求不会产生半行拼接。
+启动时以追加方式打开，**不会**截断已有日志 —— 重启前的现场是最值钱的部分。
+
 ### 离线报告
 
 ```bash
@@ -414,7 +460,10 @@ python proxy.py [选项]
   --require-key         只接受下游自带 key, 忽略服务端默认 key
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
-  --debug               输出详细错误
+  --log-mode MODE       prod | debug            (默认 prod)
+  --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
+  --log-backups N       轮转保留份数              (默认 3, 0 为直接清空)
+  --debug               等同 --log-mode debug
 ```
 
 环境变量：`OPENCODE_API_KEY`（**可选**）、`PROXY_ACCESS_KEYS`（可选）、
