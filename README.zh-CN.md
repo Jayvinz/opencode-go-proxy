@@ -92,6 +92,38 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 只有当服务端没配默认 key 时，才需要这个 `Authorization` 头。见下节。
 
+### 5. 可选：开机自启
+
+如果希望登录后代理一直在，把它注册成用户级后台服务。一条命令，
+不需要管理员权限，也不需要编译：
+
+```bash
+python scripts/autostart.py install     # 注册
+python scripts/autostart.py status      # 查看是否已注册 / 在跑
+python scripts/autostart.py uninstall   # 移除
+```
+
+| 平台 | 机制 | 范围 |
+|---|---|---|
+| Linux | systemd 用户级 unit（`systemctl --user`） | 登录时启动；想开机即启（不登录）加 `loginctl enable-linger` |
+| macOS | launchd LaunchAgent（`launchctl bootstrap`） | 登录时启动，异常退出自动重启 |
+| Windows | 放入「启动」文件夹 | 登录时以当前用户运行，**无需管理员** |
+
+几个值得知道的细节：
+
+- 它记录的是**当前 Python 解释器的绝对路径** —— 想用哪个解释器跑服务，
+  就用哪个解释器执行这条命令。虚拟环境也支持。
+- **密钥不会写进服务定义。** 服务只是带着你的参数启动 `proxy.py`，
+  而 `proxy.py` 在运行时自己读 `.env`。systemd unit 和 launchd plist
+  在同用户下是其它进程可读的，把 key 写进去等于泄露。
+- Windows 上 `schtasks /Create /SC ONLOGON` 需要管理员权限，所以这里改用
+  「启动」文件夹。登录时会弹出一个控制台窗口，保持它开着即可；
+  想完全隐藏可以用 `.vbs` 包一层。
+- 如果监听地址不是回环、而 `.env` 里又没设 `PROXY_ACCESS_KEYS`，
+  它会**拒绝安装** —— 那个组合等于把额度送给整个网段。
+
+以后想改端口或参数，重新跑一次 `install` 覆盖即可。
+
 ---
 
 ## API Key 是可选的
@@ -448,6 +480,7 @@ CI 在 Linux / macOS / Windows 上跑下面四个脚本。
 python scripts/ci_stdlib_only.py          # 全项目不引入任何第三方库
 python scripts/ci_e2e_cache.py            # 自己拉起两个 mock，断言缓存复用
 python scripts/ci_access_key.py           # 访问鉴权的组合矩阵
+python scripts/ci_autostart.py            # 自启定义文件的生成
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 ```
 
@@ -504,6 +537,45 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 
 欢迎提 issue 和 PR。如果你要改缓存相关逻辑，请附上压测数据或日志片段说明
 改前改后 —— 这个代码库有个习惯：看起来"显然正确"的优化，实测往往是错的。
+
+### CI 做什么，发布什么产物
+
+两个工作流：
+
+**`ci.yml` —— 只跑测试，不发布任何东西。** 每次 push 和 PR 触发，
+覆盖 Linux（Ubuntu 22.04 与 latest）和 Windows，Python 3.8 / 3.12：
+
+| 步骤 | 检查什么 |
+|---|---|
+| 语法 | 所有脚本能编译 |
+| PEP 585 注解 | 必须被 `from __future__ import annotations` 覆盖，否则 3.8 上 import 就炸 |
+| 零依赖 | 全项目没有任何第三方 import |
+| 缓存复用 | 同一请求发两次，第二次必须报告 cached token |
+| 访问鉴权 | 开/关矩阵，并断言口令绝不会被发往上游 |
+| GBK 控制台 | 无法编码的输出不会让进程崩溃 |
+
+**刻意没有配 macOS runner。** 托管 macOS 按 10 倍计费，而且队列经常分配不到
+机器 —— 任务一直 pending，最后被 cancelled，得到一个和代码毫无关系的红叉。
+这个项目没有 macOS 特有的东西：Python 本身是可移植的，shell 脚本有语法检查。
+
+**`release.yml` —— 只在打 tag 时发布。** push 一个 `v1.2.3`，它会先重跑测试，
+然后把三个压缩包挂到 GitHub Release：
+
+```
+opencode-go-proxy-v1.2.3-linux.tar.gz
+opencode-go-proxy-v1.2.3-macos.tar.gz
+opencode-go-proxy-v1.2.3-windows.zip
+SHA256SUMS.txt
+```
+
+**这些是源码包，不是编译好的二进制。** 这是刻意选的。项目零依赖，
+用 PyInstaller / Nuitka 打包会额外引入：每平台一套构建矩阵、Windows 上
+为避免 SmartScreen 警告所需的代码签名、以及更慢的下载 —— 最后得到一个和
+`git clone` 行为完全一样的东西。分平台打包的唯一理由是行尾符
+（`start.sh` 必须是 LF）和启动脚本要对得上。
+
+如果你确实想要单文件可执行程序，`pyinstaller --onefile proxy.py` 是能用的，
+只是本仓库不这么发。
 
 ## 许可证
 

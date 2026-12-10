@@ -1,0 +1,119 @@
+name: release
+
+# Runs only when you push a tag like v1.2.3. CI (ci.yml) is the test gate;
+# this workflow packages and publishes.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: verify before packaging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Syntax
+        run: |
+          python -m py_compile proxy.py analyze_cache.py bench.py \
+            bench_live.py mock_upstream.py mock_cache_upstream.py
+          python -m py_compile scripts/*.py
+      - name: Stdlib only
+        run: python scripts/ci_stdlib_only.py
+      - name: Cache reuse
+        run: python scripts/ci_e2e_cache.py
+      - name: Access gating
+        run: python scripts/ci_access_key.py
+      - name: Autostart definitions
+        run: python scripts/ci_autostart.py
+
+  package:
+    name: package
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build archives
+        run: |
+          set -eu
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          # Source-only packages. This project has zero third-party
+          # dependencies and runs on the user's own Python, so shipping
+          # per-platform binaries would add build complexity, a code-signing
+          # requirement on Windows, and a download that is slower than
+          # cloning — for no functional gain.
+          for os in linux macos windows; do
+            name="opencode-go-proxy-${TAG}-${os}"
+            rm -rf "build/${name}"
+            mkdir -p "build/${name}"
+            # Everything needed to run, plus docs and the scripts.
+            # Dotfiles are listed explicitly: `cp -r dir/*` would skip them,
+            # and .env.example is how a new user learns what to configure.
+            cp -r proxy.py analyze_cache.py bench.py bench_live.py \
+                  mock_upstream.py mock_cache_upstream.py \
+                  README.md README.zh-CN.md LICENSE scripts \
+                  "build/${name}/"
+            cp .env.example .gitattributes .gitignore "build/${name}/"
+            # Nothing generated locally should ever ship.
+            rm -rf "build/${name}/scripts/__pycache__"
+            find "build/${name}" -name "*.db" -o -name "*.log" -o -name ".env" \
+              | xargs -r rm -f
+            if [ "$os" = "windows" ]; then
+              ( cd build && zip -qr "../dist/${name}.zip" "${name}" )
+            else
+              tar -czf "dist/${name}.tar.gz" -C build "${name}"
+            fi
+          done
+          ls -lh dist
+
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/*
+          body: |
+            Zero-dependency OpenAI-compatible proxy for OpenCode Go.
+
+            **These archives are source packages, not compiled binaries.** The
+            project has no third-party dependencies, so it runs on whatever
+            Python 3.8+ you already have — cloning the repo works identically.
+            Pick the archive matching your OS only to get the right line
+            endings and start script.
+
+            | Platform | Start |
+            |---|---|
+            | Linux / macOS | `./scripts/start.sh` |
+            | Windows | `scripts\start.bat` |
+
+            Optional autostart (login-time background service):
+
+            ```
+            python scripts/autostart.py install
+            python scripts/autostart.py status
+            python scripts/autostart.py uninstall
+            ```
+
+            See `README.md` / `README.zh-CN.md` for keys, access gating and
+            cache diagnostics. `SHA256SUMS.txt` covers every asset.

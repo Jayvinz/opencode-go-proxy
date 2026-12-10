@@ -95,6 +95,41 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 The `Authorization` header is only needed if the server has no default key.
 See below.
 
+### 5. Optional: start it at login
+
+If you want the proxy available whenever you are logged in, register it as a
+user-level background service. One command, no admin rights, nothing to
+compile:
+
+```bash
+python scripts/autostart.py install     # register
+python scripts/autostart.py status      # is it registered / running
+python scripts/autostart.py uninstall   # remove
+```
+
+| Platform | Mechanism | Scope |
+|---|---|---|
+| Linux | systemd user unit (`systemctl --user`) | starts at login; add `loginctl enable-linger` to start before login |
+| macOS | launchd LaunchAgent (`launchctl bootstrap`) | starts at login, restarted on failure |
+| Windows | file in the Startup folder | runs at logon as you; **no Administrator needed** |
+
+Details worth knowing:
+
+- It records the **current interpreter path** — so run it with the same Python
+  you want the service to use. A virtualenv is fine.
+- Secrets are **not** copied into the service definition. The unit runs
+  `proxy.py` with your flags, and `proxy.py` reads `.env` at run time. systemd
+  units and launchd plists are readable by other processes as your user, so
+  putting an API key in them would be a leak.
+- On Windows, `schtasks /Create /SC ONLOGON` requires Administrator, so this
+  uses the Startup folder instead. A console window appears at logon; keep it
+  open, or wrap it in a `.vbs` launcher to hide it.
+- It refuses to install a service bound to a non-loopback address unless
+  `PROXY_ACCESS_KEYS` is set in `.env` — that configuration hands your credit
+  to everyone on the network.
+
+To change the port or flags later, run `install` again; it overwrites.
+
 ---
 
 ## API keys are optional
@@ -467,6 +502,7 @@ of them yourself — none of them need a key or network access:
 python scripts/ci_stdlib_only.py          # no third-party imports anywhere
 python scripts/ci_e2e_cache.py            # spins up both mocks, asserts reuse
 python scripts/ci_access_key.py           # access-gating matrix
+python scripts/ci_autostart.py            # unit-file generation
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
 ```
 
@@ -536,6 +572,48 @@ access password is never mistaken for an upstream key.
 Issues and PRs welcome. If you're changing the cache logic, please include a
 benchmark or a log excerpt showing before/after — this codebase has a habit of
 "obvious optimizations" that turn out to be wrong.
+
+### What CI does, and what it publishes
+
+Two workflows:
+
+**`ci.yml` — tests only, publishes nothing.** Runs on every push and PR across
+Linux (Ubuntu 22.04 + latest) and Windows, on Python 3.8 and 3.12:
+
+| Step | Checks |
+|---|---|
+| Syntax | everything compiles |
+| PEP 585 annotations | deferred via `from __future__ import annotations`, or 3.8 breaks at import |
+| Stdlib only | no third-party import anywhere |
+| Cache reuse | two identical calls; second must report cached tokens |
+| Access gating | on/off matrix, and that a password is never sent upstream |
+| GBK console | unencodable output does not kill the process |
+
+There is deliberately **no macOS runner**. Hosted macOS minutes are billed at
+10× and the queue frequently fails to allocate one, so the job sits pending and
+then gets cancelled — a red X that says nothing about the code. Nothing here is
+macOS-specific enough to justify that: the Python is portable, and the shell
+scripts are syntax-checked.
+
+**`release.yml` — publishes, on tags only.** Push `v1.2.3` and it re-runs the
+test suite, then attaches three archives to a GitHub Release:
+
+```
+opencode-go-proxy-v1.2.3-linux.tar.gz
+opencode-go-proxy-v1.2.3-macos.tar.gz
+opencode-go-proxy-v1.2.3-windows.zip
+SHA256SUMS.txt
+```
+
+**These are source packages, not compiled binaries.** That is a deliberate
+choice. The project has zero dependencies, so a PyInstaller/Nuitka build would
+add a per-platform build matrix, a Windows code-signing requirement to avoid
+SmartScreen warnings, and a slower download — to produce something that behaves
+identically to `git clone`. The OS-specific archives exist only so you get the
+right line endings (`start.sh` needs LF) and start script.
+
+If you would rather have a single-file executable, `pyinstaller --onefile
+proxy.py` works; it is just not what this repo ships.
 
 ## License
 

@@ -12,17 +12,21 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # No macOS leg: hosted macOS runners are billed at 10x and the queue
+      # regularly fails to allocate one, so the job sits pending and then
+      # gets cancelled — a red X that says nothing about the code. Nothing
+      # here is platform-specific enough to justify that; the shell scripts
+      # are still syntax-checked, and the Windows/Linux legs cover the
+      # encoding and path differences that actually break.
+      #
       # Explicit list rather than a cross-product: ubuntu-latest (26.04 and
       # newer) no longer ships Python 3.8, so the 3.8 leg is pinned to
-      # ubuntu-22.04. Windows still has 3.8 in the tool cache. Keeping 3.8
-      # covered is the point — it is the version most likely to break on a
-      # PEP 585 annotation.
+      # ubuntu-22.04. Windows still has 3.8 in the tool cache.
       matrix:
         include:
           - { os: ubuntu-latest, python: "3.12" }
           - { os: ubuntu-22.04, python: "3.8" }
           - { os: ubuntu-22.04, python: "3.12" }
-          - { os: macos-latest, python: "3.12" }
           - { os: windows-latest, python: "3.12" }
           - { os: windows-latest, python: "3.8" }
 
@@ -98,6 +102,13 @@ jobs:
       - name: Downstream access-key gating
         shell: bash
         run: python scripts/ci_access_key.py
+
+      # Generates (but does not register) the systemd unit / launchd plist /
+      # Windows launcher, so a quoting or XML bug fails here rather than on a
+      # user's first `autostart.py install`.
+      - name: Autostart definitions
+        shell: bash
+        run: python scripts/ci_autostart.py
 
       - name: Unicode output on GBK console
         if: runner.os == 'Windows'

@@ -39,3 +39,9 @@ desktop.ini
 dist/
 build/
 *.spec
+
+# ---- 自启生成的启动器 ----
+# scripts/autostart.py 会把一个 .cmd 包装脚本写到这里 (Windows 上
+# schtasks 的 /TR 有 261 字符上限, 必须用包装脚本规避)。里面是绝对路径,
+# 属于本机生成物, 不该进仓库。
+.runtime/
