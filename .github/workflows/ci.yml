@@ -46,7 +46,8 @@ jobs:
             scripts/ci_e2e_cache.py scripts/ci_gbk_stdout.py \
             scripts/ci_access_key.py scripts/ci_autostart.py \
             scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
-            scripts/ci_port_busy.py
+            scripts/ci_port_busy.py scripts/ci_money_format.py \
+            scripts/ci_cache_diag.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -127,6 +128,26 @@ jobs:
       - name: Cost formatting
         shell: bash
         run: python scripts/ci_money_format.py
+
+      # The cache diagnostic decides whether a MISS is real. Two ways it lied
+      # in production, both covered here:
+      #
+      #   1. Treating any shared prefix as "the same conversation". Message 0
+      #      is always the same system prompt, so two unrelated requests share
+      #      at least one message -- a brand-new session got reported as
+      #      "prefix broken" and inherited some other session's cached count,
+      #      producing fake drops like (107264 -> 13056).
+      #   2. Recording a throughput from a near-zero generation time. When the
+      #      upstream flushes the whole response in one packet, first token and
+      #      last token land on the same timestamp, gen_ms ends up at 0.4ms,
+      #      and 141 tokens become 141000 t/s -- a number that looks plausible
+      #      enough to survive eyeballing and inflates the average 4x.
+      #
+      # A false alarm here is worse than no alarm: it sends people chasing a
+      # client bug that did not happen.
+      - name: Cache diagnostic must not cry wolf
+        shell: bash
+        run: python scripts/ci_cache_diag.py
 
       # Generates (but does not register) the systemd unit / launchd plist /
       # Windows launcher, so a quoting or XML bug fails here rather than on a

@@ -988,6 +988,25 @@ class CacheDiag:
     之后全部作废 —— 这就是要报给用户的结论。
     """
 
+    # ---- 判定"同一段对话"的门槛 ----
+    #
+    # 为什么不能只看公共前缀长度: 第 0 条永远是同一段 system prompt
+    # ("This conversation is powered by ..."), 所以任意两个请求的前缀
+    # 至少有 1 条相同。只凭 k >= 1 就认定"这是同一段对话的后续",
+    # 会把一个全新会话认成某个无关会话的延续 —— 首轮的 miss 于是被
+    # 报成"前缀被破坏"。实测 8 条 MISS! 告警里 4 条都是这个原因。
+    #
+    # 为什么也不能只看比例: 新会话首轮往往只有 2 条消息, "重合 1 条 /
+    # 共 2 条" = 50%, 任何比例门槛在分母这么小时都会放行。
+    #
+    # 为什么也不能只用绝对条数: 真正的小会话 (6 条) 追加一轮后重合 6 条,
+    # 单看绝对数会把真异常挡在门外。
+    #
+    # 所以两个条件必须同时成立:
+    #   重合条数 >= MIN_SHARED_MSGS  (排除"只有 system prompt 相同")
+    #   重合占比 >= 2/3              (排除"只撞上零散几条")
+    MIN_SHARED_MSGS = 3
+
     def __init__(self, verbose: bool = True):
         self.verbose = verbose
         self._lock = threading.Lock()
@@ -1033,64 +1052,88 @@ class CacheDiag:
         应该复用 (却没复用成功) 的基准。
         """
         with self._lock:
-            # 先按 sid 取, 再兜底全表扫最长公共前缀
+            # 统一用"这段对话还能复用多少"来判断候选是否可信。
+            # 前缀长度 k 与整体重合度 ov 是两件事: 第 1 条被改写时 k 会
+            # 掉到 1, 但其余 160 条仍完全一致 —— 那种情况恰恰最该报警,
+            # 不能因为 k 小就把候选整个丢掉。
+            def _prefix_len(a: tuple, b: tuple) -> int:
+                k = 0
+                n = min(len(a), len(b))
+                while k < n and a[k] == b[k]:
+                    k += 1
+                return k
+
+            def _shared(a: tuple, b: tuple) -> int:
+                return sum(1 for i in range(min(len(a), len(b)))
+                           if a[i] == b[i])
+
+            def _trust(shared: int, total: int) -> bool:
+                """重合 shared 条 (共 total 条可比) 是否足以判定同一段对话。"""
+                if shared < self.MIN_SHARED_MSGS:
+                    return False
+                return shared * 3 >= total * 2
+
+            # 先按 sid 取: sid 是靠前缀链算出来的, 同 sid 说明前缀一路匹配,
+            # 天然可信。但 sid 变了不代表换了对话 (首条被改写就会变 sid),
+            # 所以后面还要兜底。
             cand: list[tuple[str, tuple, dict]] = []
             if sid in self._last:
                 cand.append((sid, self._last[sid], self._last_meta.get(sid, {})))
+
+            # 兜底一: 最长公共前缀。要求前缀够长才算数, 否则"只有
+            # system prompt 相同"会被当成同一段对话。
             best_other, best_k = None, 0
             for k2, s2 in self._last.items():
                 if k2 == sid or not s2:
                     continue
-                k = 0
-                n = min(len(s2), len(sig))
-                while k < n and s2[k] == sig[k]:
-                    k += 1
+                k = _prefix_len(s2, sig)
                 if k > best_k:
                     best_k, best_other = k, k2
-            if best_other is not None:
+            if best_other is not None and best_k >= self.MIN_SHARED_MSGS:
                 cand.append((best_other, self._last[best_other],
                              self._last_meta.get(best_other, {})))
 
-            # 公共前缀为 0 时不能直接当"首轮" —— 第 0 条被改写 (最常见:
-            # system prompt 里插了时间戳) 正是最坏情况, 漏报代价最大。
-            # 这时改用"非前缀重合度"判断: 同一对话被改了开头的话,
-            # 其余消息仍会大量重合; 真正的新对话则不会。
+            # 兜底二: 第 0 条被改写导致公共前缀为 0 时, 前缀长度判断
+            # 完全失效 (最坏情况: system prompt 里插了时间戳, 整条前缀作废,
+            # 恰恰最该报警)。这时改用"整体重合度": 同一段对话被改了开头,
+            # 其余消息仍会大量重合; 真正的新对话则只有 system prompt 重合。
             #
-            # 门槛不用"比例": 只有 2 条消息的对话里, 1/2 就等于"必须全中",
-            # 反而把 "system 变了 + user 没变" 这种最典型的情形挡在门外
-            # (实测就是这个坑)。改成绝对条件: 至少 1 条重合, 且占比不低于 1/3。
+            # 这里的门槛就是修误报的关键。新会话首轮通常只有 2 条消息,
+            # 与任意历史的重合数 = 1 (只有 system prompt), 必须判为不可信;
+            # 而真实案例 166 条 vs 162 条能重合约 161 条, 必须判为可信。
+            # MIN_SHARED_MSGS 同时挡住"2 条里中 1 条 = 50%"这种分母陷阱。
             if not cand:
-                best_ov, best_ov_key = 0, None
-                best_len = 0
+                best_ov, best_ov_key, best_len = 0, None, 0
                 for k2, s2 in self._last.items():
                     if not s2:
                         continue
-                    ov = sum(1 for i in range(min(len(s2), len(sig)))
-                             if s2[i] == sig[i])
-                    if ov > best_ov or (ov == best_ov and best_ov_key is None):
+                    ov = _shared(s2, sig)
+                    if ov > best_ov:
                         best_ov, best_ov_key = ov, k2
                         best_len = min(len(s2), len(sig))
-                if best_ov_key is not None and best_ov >= 1 \
-                        and best_ov * 3 >= best_len:
+                if best_ov_key is not None and _trust(best_ov, best_len):
                     cand.append((best_ov_key, self._last[best_ov_key],
                                  self._last_meta.get(best_ov_key, {})))
 
-            # 选公共前缀最长的那个候选
-            chosen, chosen_k = None, -1
+            # 选公共前缀最长的那个候选; 前缀打平时取整体重合度更高的,
+            # 否则会因为遍历顺序挑中一个关系更远的会话, prev_cached 跟着串号。
+            chosen, chosen_k, chosen_ov = None, -1, -1
             for csid, csig, cmeta in cand:
-                k = 0
-                n = min(len(csig), len(sig))
-                while k < n and csig[k] == sig[k]:
-                    k += 1
-                if k > chosen_k:
-                    chosen, chosen_k = (csid, csig, cmeta), k
+                k = _prefix_len(csig, sig)
+                ov = _shared(csig, sig)
+                if k > chosen_k or (k == chosen_k and ov > chosen_ov):
+                    chosen, chosen_k, chosen_ov = (csid, csig, cmeta), k, ov
             prev_sig = chosen[1] if chosen else None
             prev_meta = chosen[2] if chosen else {}
             base_sid = chosen[0] if chosen else None
+            # 是否确认是同一段对话的后续。prev_sig 存在就说明找到了可信
+            # 基准 (候选都是过了 _trust 门槛的), 否则本轮就是首轮。
+            same_conv = prev_sig is not None
 
             d = {"sid": sid, "model": model, "msgs": len(sig),
                  "prev_msgs": len(prev_sig) if prev_sig is not None else None,
-                 "first_turn": prev_sig is None,
+                 "first_turn": not same_conv,
+                 "same_conversation": same_conv,
                  "base_sid": base_sid,
                  "sid_changed": bool(base_sid and base_sid != sid),
                  "diverge_at": None, "diverge_reason": "", "diverge_text": "",
@@ -1099,6 +1142,8 @@ class CacheDiag:
             if prev_sig is not None:
                 k = chosen_k
                 d["kept"] = k
+                # 只有同一段对话才谈得上"分叉"。新会话与本轮的长度差
+                # 不代表任何前缀关系, 报分叉位置只会制造噪音。
                 if k == 0 and min(len(prev_sig), len(sig)) > 0:
                     # 公共前缀 0: 首条就被改写, 上游一个 token 都复用不到
                     d["diverge_at"] = 0
@@ -1146,17 +1191,28 @@ class CacheDiag:
                   "ttft_ms": ttft, "dur_ms": dur})
         # 上一轮的 cached 必须在锁内取: compare() 已经写入本轮基线,
         # 而并发的另一轮可能正好在这两步之间覆盖它。
+        #
+        # 但只有在确认"base_sid 是本轮同一段对话"时才允许回退。否则一个
+        # 全新会话会继承无关会话的 cached, 报出"cached 下降 (107264->13056)"
+        # 这种假跌幅 —— 数字看起来很具体, 反而比不报更误导。
         with self._lock:
             prev_c = self._last_meta.get(d["sid"], {}).get("cached")
-            if prev_c is None and d.get("base_sid"):
-                prev_c = self._last_meta.get(d["base_sid"], {}).get("cached")
+            if prev_c is None:
+                base = d.get("base_sid")
+                if base and d.get("same_conversation"):
+                    prev_c = self._last_meta.get(base, {}).get("cached")
         d["prev_cached"] = prev_c
         # 结论。顺序很重要: 先排除"物理上不可能命中"的情形,
         # 剩下的 cached==0 才是真的异常。
+        #
+        # 注意 prev_c 为 None 时绝不能报"破坏"/"下降": 没有可比的上轮,
+        # 就无从判断缓存是否变少了。这类请求只能是"首轮"或"持续 miss"。
         if d["first_turn"]:
             d["verdict"] = "首轮 (无可复用前缀, miss 正常)"
         elif p <= 1024 and c == 0:
             d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
+        elif c == 0 and prev_c is None:
+            d["verdict"] = "持续 miss (无可比上轮)"
         elif c == 0 and prev_c:
             d["verdict"] = "缓存从有到无 -> 前缀被破坏"
         elif c == 0 and d.get("diverge_at") is not None:
@@ -1622,13 +1678,22 @@ class Store:
         # 速度统一在存储层兜底计算, 两条路径都覆盖:
         #   流式   gen_ms = 首字后到结束的纯生成耗时
         #   非流式 gen_ms 未提供 -> 用 duration 近似 (TTFT 与总时长大致同位)
+        #
+        # 生成耗时过短时不记速度, 记 NULL。
+        # 原因是实测踩到过: 上游把整个响应塞进一个 TCP 包发完, 首字与结尾
+        # 同一瞬间被观测到, gen 只有 0.4ms, 141 tokens 于是算出 141000 t/s。
+        # 这个数字会污染面板的算术平均 (实测把它从 122 拉到 484, 虚高 4 倍),
+        # 而且它看起来"像个正常数值", 比明显异常更难发现。
+        # 6ms 以下已小于一个缓存块/一个 token 的合理解码时间, 属测量盲区,
+        # 宁可不报, 也不要报一个假数。
+        MIN_GEN_MS_FOR_TPS = 6.0
         if "speed_tps" not in kw:
             out = kw.get("output_tokens") or 0
             if out:
                 gen = kw.get("gen_ms")
                 if gen is None:
                     gen = kw.get("duration_ms")
-                if gen and gen > 0:
+                if gen and gen >= MIN_GEN_MS_FOR_TPS:
                     sets.append("speed_tps=?")
                     vals.append(out / (gen / 1000.0))
 
@@ -1832,7 +1897,8 @@ class Store:
                          / NULLIF(SUM(CASE WHEN status BETWEEN 200 AND 299
                                            AND output_tokens > 0 AND gen_ms > 0
                                            THEN gen_ms ELSE 0 END) / 1000.0, 0) tps,
-                       AVG(CASE WHEN status BETWEEN 200 AND 299 AND speed_tps IS NOT NULL THEN speed_tps END) tps_avg,
+                       AVG(CASE WHEN status BETWEEN 200 AND 299 AND speed_tps IS NOT NULL
+                                AND speed_tps < 5000 THEN speed_tps END) tps_avg,
                        SUM(CASE WHEN status BETWEEN 200 AND 299 AND stream=1 THEN 1 ELSE 0 END) streams,
                        SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cost_usd ELSE 0 END) cost,
                        SUM(CASE WHEN status BETWEEN 200 AND 299 THEN list_cost_usd ELSE 0 END) list_cost,
@@ -1895,7 +1961,7 @@ class Store:
                        SUM(output_tokens) / NULLIF(
                          SUM(CASE WHEN output_tokens > 0 AND gen_ms > 0
                                   THEN gen_ms ELSE 0 END) / 1000.0, 0) tps,
-                       AVG(speed_tps) tps_avg,
+                       AVG(CASE WHEN speed_tps < 5000 THEN speed_tps END) tps_avg,
                        SUM(cost_usd) cost,
                        SUM(list_cost_usd) list_cost,
                        SUM(allowance_usd) allowance
@@ -2393,7 +2459,15 @@ async function tick(){
     document.getElementById('c-rate').innerHTML=(s.cache_rate*100).toFixed(1)+'<span class="u">%</span>';
     document.getElementById('c-out').innerHTML=fmtM(s.output_tokens)+'<span class="u">M</span>';
     document.getElementById('c-cached').innerHTML=fmtM(s.cached_tokens)+'<span class="u">M</span>';
-    document.getElementById('c-tps').innerHTML = s.speed_tps==null?'—':`${s.speed_tps.toFixed(1)}<span class="u">t/s</span>`;
+    // 速度显示: 把不可能的吞吐当成"没测到"。
+    // 上游偶尔把整个响应用一个 TCP 包发完, 首字与结尾同一瞬间, 生成耗时
+    // 只有零点几毫秒, 于是算出十几万 t/s。老库里已经存了这种值, 前端也要拦。
+    // 5000 t/s 远高于任何真实解码速度, 只拦明显不可能的, 不误伤正常值。
+    // 卡片和两张表共用 tpsBad 这一个判定, 免得改阈值时漏掉其中一处。
+    const tpsBad = v => v==null || v>=5000;
+    const tpsTxt = v => tpsBad(v) ? '—' : v.toFixed(1);
+    document.getElementById('c-tps').innerHTML = tpsBad(s.speed_tps) ? '—'
+      : `${tpsTxt(s.speed_tps)}<span class="u">t/s</span>`;
     document.getElementById('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
     document.getElementById('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
     setCard('c-ttft',durParts(s.avg_ttft_ms));
@@ -2407,7 +2481,7 @@ async function tick(){
       return `<tr>
         <td class="l">${esc(x.model)}</td>
         <td>${x.total}</td><td class="ok">${x.ok}</td>
-        <td class="${x.speed_tps?'ok':'dim'}">${x.speed_tps?x.speed_tps.toFixed(1):'—'}</td>
+        <td class="${(!x.speed_tps||tpsBad(x.speed_tps))?'dim':'ok'}">${tpsTxt(x.speed_tps)}</td>
         <td class="num">${fmtM(x.output_tokens)}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${fmtM(x.cached_tokens)}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
@@ -2436,7 +2510,7 @@ async function tick(){
         <td class="${cls}">${st}</td>
         <td class="${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
-        <td class="${x.speed_tps?'ok':'dim'}">${inflight?'<span class="dim">…</span>':(x.speed_tps?x.speed_tps.toFixed(1):'—')}</td>
+        <td class="${(!x.speed_tps||tpsBad(x.speed_tps))?'dim':'ok'}">${inflight?'<span class="dim">…</span>':tpsTxt(x.speed_tps)}</td>
         <td class="num">${x.output_tokens?fmtM(x.output_tokens):'<span class=dim>0</span>'}</td>
         <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?fmtM(x.cached_tokens):'0'}</td>
         <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
@@ -3108,9 +3182,13 @@ class Handler(BaseHTTPRequestHandler):
             # 流式: 纯生成耗时 = 总耗时 - 首字耗时, 这才是解码速度的真实分母
             gen = (end_ms - ttft) if ttft is not None else end_ms
             usage = _scan_usage(tail)
+            # 不钳位。以前这里写 max(gen, 1.0) 是为了防除以 0, 但那样会把
+            # "首字与结尾同一瞬间"的 0.4ms 变成 1.0ms, 一个假数字反而看起来
+            # 正常。除以 0 的风险已经在 finish() 里按 MIN_GEN_MS_FOR_TPS 处理,
+            # 这里如实记录, 让 0.4ms 在数据里就长得像 0.4ms。
             self.store.finish(rowid, status=status, duration_ms=end_ms,
-                              ttft_ms=ttft, gen_ms=max(gen, 1.0), **usage)
-            timing["gen_ms"] = max(gen, 1.0)
+                              ttft_ms=ttft, gen_ms=max(gen, 0.0), **usage)
+            timing["gen_ms"] = max(gen, 0.0)
             self._log_diag(diag, usage, ttft, end_ms, status,
                             timing=timing, rid=rid)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
