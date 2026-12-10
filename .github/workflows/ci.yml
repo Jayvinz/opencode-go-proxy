@@ -1,0 +1,138 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  check:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.8", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Syntax check all scripts
+        shell: bash
+        run: |
+          python -m py_compile proxy.py analyze_cache.py bench.py \
+            bench_live.py mock_upstream.py mock_cache_upstream.py
+
+      - name: Verify zero third-party dependencies
+        shell: bash
+        run: |
+          # The whole point of this project is stdlib-only. Fail loudly
+          # if anything outside the standard library sneaks in.
+          python - <<'PY'
+          import ast, sys, pathlib
+          stdlib = set(sys.stdlib_module_names)
+          files = ["proxy.py", "analyze_cache.py", "bench.py",
+                   "bench_live.py", "mock_upstream.py",
+                   "mock_cache_upstream.py"]
+          bad = []
+          for f in files:
+              tree = ast.parse(pathlib.Path(f).read_text(encoding="utf-8"))
+              for node in ast.walk(tree):
+                  names = []
+                  if isinstance(node, ast.Import):
+                      names = [a.name.split(".")[0] for a in node.names]
+                  elif isinstance(node, ast.ImportFrom) and node.module \
+                          and node.level == 0:
+                      names = [node.module.split(".")[0]]
+                  for n in names:
+                      if n not in stdlib:
+                          bad.append(f"{f}: {n}")
+          if bad:
+              print("third-party imports found:")
+              for b in bad:
+                  print("  " + b)
+              sys.exit(1)
+          print("OK: stdlib only")
+          PY
+
+      - name: Start proxy against mock upstream
+        shell: bash
+        run: |
+          python mock_cache_upstream.py --port 8899 &
+          sleep 2
+          OPENCODE_API_KEY=dummy \
+          OPENCODE_UPSTREAM=http://127.0.0.1:8899/v1/chat/completions \
+          OPENCODE_UPSTREAM_MODELS=http://127.0.0.1:8899/v1/models \
+          python proxy.py --port 8792 --db ./ci.db --no-sync \
+            --log-file ci.log &
+          sleep 4
+          curl -sf http://127.0.0.1:8792/health
+
+      - name: Send a request and assert cache reuse
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+
+          URL = "http://127.0.0.1:8792/v1/chat/completions"
+          body = "prefix cache verification text. " * 300
+          msgs = [{"role": "system", "content": "You are helpful."},
+                  {"role": "user", "content": body}]
+
+          def call():
+              data = json.dumps({"model": "mock-m", "messages": msgs,
+                                 "stream": False}).encode()
+              req = urllib.request.Request(
+                  URL, data=data,
+                  headers={"Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read())["usage"]
+
+          first = call()
+          time.sleep(1)
+          second = call()
+
+          cached = (second.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+          print("first :", first)
+          print("second:", second)
+
+          # First turn is a miss by definition; second must hit.
+          assert cached > 0, f"expected cache reuse on second call, got {cached}"
+          print(f"OK: second call reused {cached} cached tokens")
+          PY
+
+      - name: Check diagnosis log format
+        shell: bash
+        run: |
+          echo "--- ci.log ---"
+          cat ci.log || true
+          grep -q "\[CACHE\]" ci.log || { echo "no [CACHE] lines emitted"; exit 1; }
+          grep -q "前缀正常复用\|reused" ci.log || \
+            echo "note: no reuse verdict line (timing dependent)"
+          echo "OK: log format present"
+
+      - name: Unicode output on GBK console
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          # Regression guard: Windows consoles default to GBK, and unencodable
+          # characters must not crash the process.
+          PYTHONIOENCODING=gbk python - <<'PY'
+          import importlib.util
+          spec = importlib.util.spec_from_file_location("px", "proxy.py")
+          px = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(px)
+          px._make_stdout_safe()
+          print("unsupported: \ufffd emoji: 🚀 chinese: 中文")
+          print("OK: did not crash")
+          PY
+
+      - name: Shell script syntax
+        if: runner.os != 'Windows'
+        run: bash -n scripts/start.sh && echo "OK: start.sh parses"

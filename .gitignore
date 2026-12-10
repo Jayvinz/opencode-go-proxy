@@ -1,0 +1,41 @@
+# ---- 凭据: 绝对不能提交 ----
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# 如果你的 key 曾经写进过某个脚本, 注意别把它加回来
+# (历史上 start.bat 里硬编码过, 现已改为读 .env)
+
+# ---- 运行时产物 ----
+*.db
+*.db-shm
+*.db-wal
+*.log
+cache.log
+metrics.db*
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ---- 打包产物 ----
+dist/
+build/
+*.spec

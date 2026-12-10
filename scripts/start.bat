@@ -1,0 +1,56 @@
+@echo off
+REM ============================================================
+REM  opencode-go-proxy 一键启动 (Windows)
+REM
+REM  用法: 双击本文件, 或在命令行执行 scripts\start.bat
+REM
+REM  首次使用先设置 API Key:
+REM    在项目根目录创建 .env, 内容为:
+REM      OPENCODE_API_KEY=oc_sk_xxxxx
+REM ============================================================
+setlocal enabledelayedexpansion
+cd /d "%~dp0.."
+
+REM 读取 .env (如果存在), 避免把密钥写进代码或本文件
+if exist ".env" (
+    for /f "usebackq tokens=1,* delims==" %%a in (".env") do (
+        set "k=%%a"
+        set "v=%%b"
+        if not "!k!"=="" if not "!k:~0,1!"=="#" (
+            REM 去掉值两侧可能存在的引号
+            set "v=!v:"=!"
+            set "!k!=!v!"
+        )
+    )
+)
+
+REM OPENCODE_API_KEY 是可选的: 不配也能跑, 此时完全依赖下游自带 key
+if "%OPENCODE_API_KEY%"=="" (
+    echo [info] 未设置 OPENCODE_API_KEY, 仅接受下游自带 Key
+    echo [info]   客户端需发送 Authorization: Bearer ^<key^>
+    echo.
+)
+
+if "%PORT%"=="" set PORT=8787
+if "%PROXY_LOG%"=="" set PROXY_LOG=cache.log
+
+where python >nul 2>nul
+if errorlevel 1 (
+    echo 错误: 找不到 python, 请先安装 Python 3.8 或更高版本
+    echo       安装时请勾选 "Add Python to PATH"
+    pause
+    exit /b 1
+)
+
+echo.
+echo 正在启动 opencode-go-proxy ...
+echo   面板:  http://127.0.0.1:%PORT%/
+echo   接口:  http://127.0.0.1:%PORT%/v1/chat/completions
+echo   本窗口需保持开启; 关闭窗口即停止服务。
+echo.
+
+python proxy.py --port %PORT% --log-file "%PROXY_LOG%" %*
+
+echo.
+echo [proxy] 已退出, 按任意键关闭
+pause >nul

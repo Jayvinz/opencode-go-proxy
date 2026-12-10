@@ -1,0 +1,2331 @@
+#!/usr/bin/env python3
+"""
+OpenCode Go -> OpenAI 兼容本地转发层  (v4)
+
+变更要点 (v4)
+    * 指标落 SQLite (默认 metrics.db), 进程重启不丢历史
+    * 模型不写死: 启动时从上游 /v1/models 拉取目录, 落库缓存;
+      任意 model id 原样透传, 面板按模型分组统计
+    * 多模态: 识别 text / image / audio / video 输入, 统计图片数量;
+      图片签名对 base64 data URL 只做"长度+首段摘要", 避免大对象拖慢
+    * 面板支持按模型 / 状态筛选, 展示逐模型命中率
+
+启动
+    OPENCODE_API_KEY=oc_sk_xxx python proxy.py [--port 8787] [--db metrics.db]
+
+面板
+    http://127.0.0.1:8787/
+    /api/summary?hours=24&model=xxx
+    /api/requests?limit=200&model=xxx&status=err
+    /api/models
+    /api/breakdown?hours=24     # 逐模型聚合
+    /api/export.csv             # 明细导出
+    /health                     # 存活探针, 不打上游
+
+在 WorkBuddy 的 models.json 里填
+    url:              http://127.0.0.1:8787/v1/chat/completions
+    useCustomProtocol: true
+    模型 id 与 OpenCode Go 模型名一致 (如 deepseek-v4.1-flash)
+
+指标口径
+    首字 TTFT : 向上游发出请求 -> 收到第一个有实际内容的 delta
+    持续时间  : 请求发起 -> 完整返回
+    缓存命中  : usage.prompt_tokens_details.cached_tokens
+    命中率    : 缓存命中 / 输入 prompt_tokens
+    流式会自动注入 stream_options.include_usage=true, 否则上游不吐 usage
+"""
+
+import argparse
+import csv
+import hashlib
+import http.client
+import io
+import json
+import os
+import queue
+import re
+import sqlite3
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+UPSTREAM = os.environ.get(
+    "OPENCODE_UPSTREAM",
+    "https://opencode.ai/inference/go/openai/v1/chat/completions")
+UPSTREAM_MODELS = os.environ.get(
+    "OPENCODE_UPSTREAM_MODELS",
+    "https://opencode.ai/inference/go/v1/models")
+UA = "workbuddy-local-bridge/4.1"
+
+DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.db")
+
+
+# ================================================================ 上游凭据
+
+def _caller_of(auth_header: str) -> str:
+    """给调用方一个稳定的短标识, 用来在指标里分组。
+
+    只做哈希, 不存明文 key —— 数据库可能被分享或备份, 不该带着凭据。
+    """
+    h = hashlib.sha256(auth_header.encode("utf-8", "replace")).hexdigest()
+    return "caller_" + h[:8]
+
+
+def resolve_credentials(auth_header: str, default_key: str) -> tuple[str, str, str]:
+    """决定这次请求用哪个上游 key。返回 (key, caller, error)。
+
+    设计原则: **下游自带的 key 优先。**
+
+    这样同一个代理可以服务多个场景:
+      * 单机自用     —— 服务端配一个 OPENCODE_API_KEY, 客户端随便填
+      * 多人共用     —— 服务端不配 key, 每个客户端用自己的
+      * 网关 / 中转  —— 上游是另一个中转服务, key 由该中转定义
+      * 服务端配了, 下游也带了 —— 用下游的 (它代表更具体的意图)
+
+    为什么不校验 key 格式: 上游可能是任意 OpenAI 兼容服务 (自建中转、
+    第三方 Gateway), key 的格式由那些服务自己定义, 这里无从判断。
+    校验只会制造假阴性。真正的判定交给上游 —— 它返回 401 就是无效,
+    代理如实透传, 用户看到的就是上游的原话。
+    """
+    raw = (auth_header or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+
+    # 客户端常见的占位符, 视同"没有提供"
+    placeholder = {"", "none", "null", "unused", "dummy", "x",
+                   "your-api-key", "sk-xxx", "changeme", "token"}
+    if raw.lower() not in placeholder and len(raw) >= 8:
+        return raw, _caller_of(raw), ""
+
+    if default_key:
+        return default_key, "default", ""
+
+    return "", "anonymous", (
+        "no API key available: the client sent none and the server has no "
+        "OPENCODE_API_KEY configured")
+
+
+# ================================================================ 归一化
+
+_VOLATILE_PATTERNS = [
+    re.compile(r"<current_time>.*?</current_time>", re.S),
+    re.compile(r"\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?"),
+    re.compile(
+        r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*,?\s+"
+        r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+"
+        r"\d{1,2},\s+\d{4}\b"
+    ),
+    re.compile(r"\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:GMT|UTC)?[+-]?\d{0,4}\b"),
+]
+
+_strip_warned = False
+_strip_lock = threading.Lock()
+
+
+def _normalize(text: str, strip: bool) -> str:
+    global _strip_warned
+    if not strip or not text:
+        return text
+    out = text
+    for pat in _VOLATILE_PATTERNS:
+        if pat.search(out):
+            out = pat.sub("\x00", out)
+    if out != text:
+        with _strip_lock:
+            if not _strip_warned:
+                _strip_warned = True
+                sys.stderr.write(
+                    "[proxy] 注意: 请求含时间类易变文本, 已归一化。\n"
+                    "[proxy]       若在前缀区, 上游缓存仍会 miss (前缀变了, 非本脚本可控)。\n"
+                )
+    return out
+
+
+def _sha(s: str, n: int = 24) -> str:
+    return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:n]
+
+
+# ================================================================ 多模态识别
+
+# OpenAI / Anthropic / Gemini 常见的图片与媒体块类型
+_IMAGE_TYPES = {"image_url", "input_image", "image"}
+_AUDIO_TYPES = {"input_audio", "audio"}
+_VIDEO_TYPES = {"video", "video_url"}
+
+
+def _media_digest(url: str) -> str:
+    """对大对象 (base64 data URL) 只摘要首段 + 长度, 保证稳定又便宜。"""
+    if url.startswith("data:"):
+        head = url[:4096]
+        return _sha(f"{len(url)}:{head}", 16)
+    return _sha(url, 16)
+
+
+def _scan_modalities(messages) -> dict:
+    """统计请求里出现的输入模态与图片数量。"""
+    images = 0
+    mods = {"text": False, "image": False, "audio": False, "video": False}
+    if not isinstance(messages, list):
+        return {"count": 0, "modalities": "text", "audio": 0, "video": 0}
+    audio = video = 0
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        if isinstance(c, str):
+            if c:
+                mods["text"] = True
+            continue
+        if not isinstance(c, list):
+            continue
+        for item in c:
+            if not isinstance(item, dict):
+                continue
+            t = item.get("type") or ""
+            if t in _IMAGE_TYPES or "image" in str(t):
+                images += 1
+                mods["image"] = True
+            elif t in _AUDIO_TYPES:
+                audio += 1
+                mods["audio"] = True
+            elif t in _VIDEO_TYPES:
+                video += 1
+                mods["video"] = True
+            elif "text" in item:
+                mods["text"] = True
+            elif "image_url" in item:
+                images += 1
+                mods["image"] = True
+        # 部分客户端把图片放在顶层 image_url
+        if m.get("image_url"):
+            images += 1
+            mods["image"] = True
+    labels = [k for k, v in mods.items() if v]
+    return {"count": images, "modalities": "+".join(labels) or "text",
+            "audio": audio, "video": video}
+
+
+def _msg_signature(m: dict, strip: bool) -> str:
+    parts = [str(m.get("role", ""))]
+    c = m.get("content")
+    if isinstance(c, str):
+        parts.append(_normalize(c, strip))
+    elif isinstance(c, list):
+        for item in c:
+            if not isinstance(item, dict):
+                parts.append(repr(item))
+                continue
+            if "text" in item and item.get("type") not in _IMAGE_TYPES:
+                parts.append(_normalize(str(item.get("text", "")), strip))
+            elif item.get("type") in _IMAGE_TYPES:
+                iu = item.get("image_url")
+                url = iu.get("url") if isinstance(iu, dict) else (iu or item.get("url") or "")
+                parts.append("img:" + _media_digest(str(url)))
+            elif item.get("type") in _AUDIO_TYPES:
+                parts.append("aud:" + _media_digest(json.dumps(item, sort_keys=True)[:4096]))
+            elif item.get("type") in _VIDEO_TYPES:
+                parts.append("vid:" + _media_digest(json.dumps(item, sort_keys=True)[:4096]))
+            else:
+                parts.append("other:" + json.dumps(item, sort_keys=True, ensure_ascii=False))
+    elif c is not None:
+        parts.append(repr(c))
+
+    tc = m.get("tool_calls")
+    if tc:
+        parts.append("tc:" + json.dumps(tc, sort_keys=True, ensure_ascii=False))
+    for k in ("tool_call_id", "name"):
+        v = m.get(k)
+        if v is not None:
+            parts.append(f"{k}={v}")
+    return _sha("\x1f".join(parts), 24)
+
+
+# ================================================================ 会话注册表
+
+class CacheDiag:
+    """缓存命中诊断。
+
+    目的: 回答"这一轮为什么没命中缓存", 而不是只记一个命中率数字。
+    判定依据是 upstream 返回的 cached_tokens 与上一轮同会话的比较:
+      - cached 上升      -> 前缀被正常复用
+      - cached 归零      -> 前缀在某处被破坏, 需要定位是哪条消息变了
+      - cached 不增不减  -> 可能总量没到缓存块粒度, 或对话没变长
+
+    定位方法: 记下上一轮每条消息的指纹, 与本轮逐条比对, 找出
+    "第一次分叉"的位置。那个位置之前的部分还能命中,
+    之后全部作废 —— 这就是要报给用户的结论。
+    """
+
+    def __init__(self, verbose: bool = True):
+        self.verbose = verbose
+        self._lock = threading.Lock()
+        self._last: dict[str, tuple] = {}      # sid -> 上轮原始指纹
+        self._last_meta: dict[str, dict] = {}  # sid -> 上轮 {model, ts, cached}
+        self.events: list[dict] = []
+        self.max_events = 500
+        self._raw: SessionRegistry | None = None
+
+    def raw_sig(self, messages) -> tuple:
+        """原始字节指纹 (不做时间归一化)。
+
+        为什么诊断不能用会话指纹: 会话指纹为了"跨轮稳定"会把
+        "当前时间 19:40:11" 这类易变文本归一成同一个值 —— 而
+        上游缓存是按**原始字节**做前缀匹配的。于是上游明明 miss 了,
+        诊断却认为前缀没变, 查不出原因 (实测: 只换时间戳时
+        strip=True 指纹相同, strip=False 不同)。
+        所以诊断必须用 strip=False 的那一套。
+        """
+        if self._raw is None:
+            self._raw = SessionRegistry(max_entries=8, strip=False)
+        return self._raw.build_sig(messages)
+
+    @staticmethod
+    def _preview(m: dict, n: int = 40) -> str:
+        c = m.get("content")
+        if isinstance(c, list):
+            c = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+        c = (c or "").replace("\n", " ").strip()
+        return c[:n] + ("…" if len(c) > n else "")
+
+    def compare(self, sid: str, sig: tuple, msgs: list, model: str) -> dict:
+        """找出与本次请求共享最长前缀的历史轮次, 与它比对。
+
+        为什么不能只看同 sid 的上一轮: 会话 ID 是靠前缀链算出来的,
+        前缀一旦被改写 (比如 system prompt 里加了时间戳), sid 就变了,
+        于是"同 sid 的上一轮"根本不存在, 诊断会误判成"首轮"而
+        静默放过 —— 恰恰是最该报警的那种情况 (实测: 只改第 3 条消息,
+        cached 从 1152 掉到 0, 但 sid 变了, 旧逻辑记成"首轮")。
+
+        上游缓存的本质是"最长公共前缀"。所以诊断也必须这么找:
+        在所有历史记录里挑公共前缀最长的那个, 它才是本轮真正
+        应该复用 (却没复用成功) 的基准。
+        """
+        with self._lock:
+            # 先按 sid 取, 再兜底全表扫最长公共前缀
+            cand: list[tuple[str, tuple, dict]] = []
+            if sid in self._last:
+                cand.append((sid, self._last[sid], self._last_meta.get(sid, {})))
+            best_other, best_k = None, 0
+            for k2, s2 in self._last.items():
+                if k2 == sid or not s2:
+                    continue
+                k = 0
+                n = min(len(s2), len(sig))
+                while k < n and s2[k] == sig[k]:
+                    k += 1
+                if k > best_k:
+                    best_k, best_other = k, k2
+            if best_other is not None:
+                cand.append((best_other, self._last[best_other],
+                             self._last_meta.get(best_other, {})))
+
+            # 公共前缀为 0 时不能直接当"首轮" —— 第 0 条被改写 (最常见:
+            # system prompt 里插了时间戳) 正是最坏情况, 漏报代价最大。
+            # 这时改用"非前缀重合度"判断: 同一对话被改了开头的话,
+            # 其余消息仍会大量重合; 真正的新对话则不会。
+            #
+            # 门槛不用"比例": 只有 2 条消息的对话里, 1/2 就等于"必须全中",
+            # 反而把 "system 变了 + user 没变" 这种最典型的情形挡在门外
+            # (实测就是这个坑)。改成绝对条件: 至少 1 条重合, 且占比不低于 1/3。
+            if not cand:
+                best_ov, best_ov_key = 0, None
+                best_len = 0
+                for k2, s2 in self._last.items():
+                    if not s2:
+                        continue
+                    ov = sum(1 for i in range(min(len(s2), len(sig)))
+                             if s2[i] == sig[i])
+                    if ov > best_ov or (ov == best_ov and best_ov_key is None):
+                        best_ov, best_ov_key = ov, k2
+                        best_len = min(len(s2), len(sig))
+                if best_ov_key is not None and best_ov >= 1 \
+                        and best_ov * 3 >= best_len:
+                    cand.append((best_ov_key, self._last[best_ov_key],
+                                 self._last_meta.get(best_ov_key, {})))
+
+            # 选公共前缀最长的那个候选
+            chosen, chosen_k = None, -1
+            for csid, csig, cmeta in cand:
+                k = 0
+                n = min(len(csig), len(sig))
+                while k < n and csig[k] == sig[k]:
+                    k += 1
+                if k > chosen_k:
+                    chosen, chosen_k = (csid, csig, cmeta), k
+            prev_sig = chosen[1] if chosen else None
+            prev_meta = chosen[2] if chosen else {}
+            base_sid = chosen[0] if chosen else None
+
+            d = {"sid": sid, "model": model, "msgs": len(sig),
+                 "prev_msgs": len(prev_sig) if prev_sig is not None else None,
+                 "first_turn": prev_sig is None,
+                 "base_sid": base_sid,
+                 "sid_changed": bool(base_sid and base_sid != sid),
+                 "diverge_at": None, "diverge_reason": "", "diverge_text": "",
+                 "model_switched": bool(prev_meta.get("model")
+                                        and prev_meta["model"] != model)}
+            if prev_sig is not None:
+                k = chosen_k
+                d["kept"] = k
+                if k == 0 and min(len(prev_sig), len(sig)) > 0:
+                    # 公共前缀 0: 首条就被改写, 上游一个 token 都复用不到
+                    d["diverge_at"] = 0
+                    if msgs and isinstance(msgs[0], dict):
+                        d["diverge_text"] = (f"role={msgs[0].get('role')} "
+                                             f"{self._preview(msgs[0])!r}")
+                    d["diverge_reason"] = "首条即分叉 (最坏: 整条前缀作废)"
+                elif k < min(len(prev_sig), len(sig)):
+                    d["diverge_at"] = k
+                    # 找出是哪条消息变了, 给人看得懂的原因
+                    if k < len(msgs) and isinstance(msgs[k], dict):
+                        cur = msgs[k]
+                        d["diverge_text"] = (f"role={cur.get('role')} "
+                                             f"{self._preview(cur)!r}")
+                        d["diverge_reason"] = "该条消息内容与上轮不同"
+                        if k == 0:
+                            d["diverge_reason"] = "首条即分叉 (最坏: 整条前缀作废)"
+                else:
+                    d["kept"] = k
+                    if len(sig) > len(prev_sig):
+                        d["diverge_reason"] = f"正常追加 {len(sig)-len(prev_sig)} 条"
+                    elif len(sig) < len(prev_sig):
+                        d["diverge_reason"] = f"消息变少 {len(prev_sig)-len(sig)} 条 (历史被截断?)"
+            # 更新基线。注意必须把上一轮的 cached 带过来:
+            # record() 要靠它判断"cached 是从有到无, 还是一直没有",
+            # 如果这里整个覆盖掉 (曾经就是这样), prev_c 恒为 None,
+            # "缓存从有到无"和"cached 下降"两个分支永远不会触发,
+            # 真正的缓存破坏会被误报成"持续 miss"。
+            self._last[sid] = sig
+            self._last_meta[sid] = {"model": model, "ts": time.time(),
+                                    "cached": prev_meta.get("cached")}
+            if len(self._last) > 512:
+                old = sorted(self._last_meta.items(), key=lambda kv: kv[1]["ts"])[:128]
+                for k2, _ in old:
+                    self._last.pop(k2, None)
+                    self._last_meta.pop(k2, None)
+            return d
+
+    def record(self, d: dict, usage: dict, ttft, dur):
+        """拿到上游 usage 后补全诊断并决定是否告警。"""
+        p = usage.get("prompt_tokens") or 0
+        c = usage.get("cached_tokens") or 0
+        d.update({"prompt": p, "cached": c,
+                  "hit": (c / p) if p else 0.0,
+                  "ttft_ms": ttft, "dur_ms": dur})
+        # 上一轮的 cached 必须在锁内取: compare() 已经写入本轮基线,
+        # 而并发的另一轮可能正好在这两步之间覆盖它。
+        with self._lock:
+            prev_c = self._last_meta.get(d["sid"], {}).get("cached")
+            if prev_c is None and d.get("base_sid"):
+                prev_c = self._last_meta.get(d["base_sid"], {}).get("cached")
+        d["prev_cached"] = prev_c
+        # 结论。顺序很重要: 先排除"物理上不可能命中"的情形,
+        # 剩下的 cached==0 才是真的异常。
+        if d["first_turn"]:
+            d["verdict"] = "首轮 (无可复用前缀, miss 正常)"
+        elif p <= 1024 and c == 0:
+            d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
+        elif c == 0 and prev_c:
+            d["verdict"] = "缓存从有到无 -> 前缀被破坏"
+        elif c == 0 and d.get("diverge_at") is not None:
+            d["verdict"] = "前缀被改写, 且本轮未能命中任何缓存块"
+        elif c == 0:
+            d["verdict"] = "持续 miss"
+        elif prev_c is not None and c < prev_c:
+            d["verdict"] = f"cached 下降 ({prev_c}->{c}) -> 前缀部分失效"
+        elif d.get("diverge_at") is not None and c > 0:
+            # 前缀被改了, 但改的位置在命中范围之后 -> 仍有部分命中
+            d["verdict"] = (f"前缀在第 {d['diverge_at']} 条被改写, "
+                            f"但前 {c} token 仍命中")
+        elif prev_c is not None and c > prev_c:
+            d["verdict"] = "cached 增长 -> 前缀正常复用"
+        elif d.get("diverge_reason", "").startswith("正常追加"):
+            d["verdict"] = "cached 持平 (追问太短, 未跨过下一缓存块)"
+        else:
+            d["verdict"] = "cached 持平 (对话未变长)"
+        # 更新基线的 cached
+        with self._lock:
+            if d["sid"] in self._last_meta:
+                self._last_meta[d["sid"]]["cached"] = c
+            self.events.append(d)
+            if len(self.events) > self.max_events:
+                del self.events[:len(self.events) - self.max_events]
+        return d
+
+    def report(self) -> dict:
+        """汇总: 全局 + 按 verdict 分类 + 最坏会话。"""
+        with self._lock:
+            ev = [dict(e) for e in self.events]
+        if not ev:
+            return {"total": 0}
+        tot_p = sum(e["prompt"] for e in ev)
+        tot_c = sum(e["cached"] for e in ev)
+        vc: dict[str, int] = {}
+        for e in ev:
+            vc[e.get("verdict", "?")] = vc.get(e.get("verdict", "?"), 0) + 1
+        # 各会话的命中情况
+        per: dict[str, dict] = {}
+        for e in ev:
+            s = per.setdefault(e["sid"], {"turns": 0, "prompt": 0, "cached": 0,
+                                          "miss_streak": 0, "worst": ""})
+            s["turns"] += 1
+            s["prompt"] += e["prompt"]
+            s["cached"] += e["cached"]
+            if e["cached"] == 0 and e["prompt"] > 1024:
+                s["miss_streak"] += 1
+            if "破坏" in e.get("verdict", ""):
+                s["worst"] = e.get("diverge_text") or e.get("verdict", "")
+        return {
+            "total": len(ev),
+            "prompt_tokens": tot_p,
+            "cached_tokens": tot_c,
+            "hit_rate": (tot_c / tot_p) if tot_p else 0.0,
+            "verdicts": vc,
+            "sessions": len(per),
+            "worst_sessions": sorted(
+                [{"sid": k, **v} for k, v in per.items() if v["miss_streak"] >= 2],
+                key=lambda x: -x["miss_streak"])[:10],
+        }
+
+
+class SessionRegistry:
+    def __init__(self, max_entries: int = 1024, strip: bool = True):
+        self._lock = threading.Lock()
+        self._records: list[tuple[tuple, str]] = []
+        self._max = max(16, max_entries)
+        self._strip = strip
+        self.new_sessions = 0
+        self.reused = 0
+        # 增量指纹缓存: 每轮请求都重算整段历史是纯 CPU 浪费,
+        # 而历史前缀在绝大多数轮次里是不变的。
+        # 实测 100 条 / 458KB 的对话, 全量 19ms vs 增量 0.19ms (100x)。
+        # 受 GIL 约束, 这段 CPU 会直接吃掉并发, 必须削掉。
+        self._sig_cache: dict[str, str] = {}
+        self._sig_order: list[str] = []
+        self._sig_cap = 20000
+        self._sig_lock = threading.Lock()
+        self._buckets: dict[str, list[int]] = {}
+
+    def _sig_of(self, m: dict) -> str:
+        """单条消息签名, 带缓存。
+
+        成本实测 (见 docs 注释): json.dumps 建键 0.69ms vs 直接算签名 7.26ms
+        @172KB, 净收益 ~10x; 小消息收益更大。所以不设长度上限,
+        只对超大单条消息 (>256KB, 多为 base64 图片) 退化为直接计算。
+        """
+        c = m.get("content")
+        size = len(c) if isinstance(c, str) else 0
+        if size > (256 << 10):
+            return _msg_signature(m, self._strip)
+        # 键必须覆盖 _msg_signature 用到的全部字段, 否则 role+content 相同
+        # 但 tool_calls/tool_call_id 不同的消息会被误判为同一条,
+        # 导致会话 ID 串号 (用户此前指出过的碰撞问题会以另一种形式复现)。
+        tc = m.get("tool_calls")
+        key = "\x1e".join((
+            str(m.get("role", "")),
+            str(size),
+            c if isinstance(c, str) else json.dumps(c, sort_keys=True, ensure_ascii=False),
+            json.dumps(tc, sort_keys=True, ensure_ascii=False) if tc else "",
+            str(m.get("tool_call_id") or ""),
+            str(m.get("name") or ""),
+        ))
+        hit = self._sig_cache.get(key)      # dict 读无需加锁, 单次原子
+        if hit is not None:
+            return hit
+        v = _msg_signature(m, self._strip)
+        with self._sig_lock:
+            if key in self._sig_cache:      # 并发下可能已被别的线程算好
+                return self._sig_cache[key]
+            self._sig_cache[key] = v
+            self._sig_order.append(key)
+            if len(self._sig_order) > self._sig_cap:
+                n = self._sig_cap // 4
+                drop, self._sig_order = self._sig_order[:n], self._sig_order[n:]
+                for k in drop:
+                    self._sig_cache.pop(k, None)
+        return v
+
+    def build_sig(self, messages) -> tuple:
+        if not isinstance(messages, list):
+            return ()
+        return tuple(self._sig_of(m) for m in messages if isinstance(m, dict))
+
+    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+        """会话 ID 必须跨模型稳定: 同一对话切换模型时, 前缀仍应复用。
+        因此 model 不参与指纹, 只在完全空消息时用于兜底。
+
+        性能: 原实现每请求在全局锁内线性扫全部记录, 1024 条时单次 0.17ms,
+        锁内排队后放大到 2.69ms (实测)。改为按首消息哈希分桶:
+        前缀链的第一条消息必然相同才能匹配成功, 所以只需扫同桶候选,
+        比较次数从 O(全部会话) 降到 O(同首消息的会话)。
+        """
+        if not sig:
+            return "ses_" + _sha("empty:" + model, 32), 0
+        head = sig[0]
+        with self._lock:
+            bucket = self._buckets.get(head, ())
+            best_pos, best_k = -1, 0
+            for pos in bucket:
+                if pos >= len(self._records):
+                    continue
+                rs, _sid = self._records[pos]
+                k = min(len(rs), len(sig))
+                if k > best_k and rs[:k] == sig[:k]:
+                    best_k, best_pos = k, pos
+            if best_pos >= 0:
+                rs, sid = self._records[best_pos]
+                # 只保留更长的那个前缀, 并刷新 LRU 位置
+                self._records[best_pos] = (sig if len(sig) >= len(rs) else rs, sid)
+                self._records.append(self._records.pop(best_pos))
+                self._reindex()
+                self.reused += 1
+                return sid, best_k
+            sid = "ses_" + _sha("|".join(sig), 32)
+            self._records.append((sig, sid))
+            while len(self._records) > self._max:
+                self._records.pop(0)
+            self._reindex()
+            self.new_sessions += 1
+            return sid, 0
+
+    def _reindex(self):
+        """重建首消息 -> 位置列表。记录数 <= max(默认1024), 重建成本可忽略。"""
+        b: dict[str, list[int]] = {}
+        for i, (rs, _sid) in enumerate(self._records):
+            if rs:
+                b.setdefault(rs[0], []).append(i)
+        self._buckets = b
+
+    def size(self) -> int:
+        with self._lock:
+            return len(self._records)
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"sessions": len(self._records),
+                    "new_sessions": self.new_sessions,
+                    "reused": self.reused}
+
+
+class FirstUserRegistry(SessionRegistry):
+    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+        head = sig[:3]
+        if not head:
+            return "ses_" + _sha("empty:" + model, 32), 0
+        with self._lock:
+            self.reused += 1
+        return "ses_" + _sha("first:" + "|".join(head), 32), len(head)
+
+
+class OffRegistry(SessionRegistry):
+    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+        with self._lock:
+            self.new_sessions += 1
+        return "ses_" + _sha(str(time.time_ns()) + model, 32), 0
+
+
+# ================================================================ 上游连接池
+
+class UpstreamPool:
+    """复用 HTTPS 连接。
+
+    为什么必须做: 实测每次新建 TLS 握手 ~370ms, 而请求本身的 TTFB 常在此量级,
+    握手开销直接把首字延迟翻倍, 也让并发吞吐被握手吞吐卡死。
+    复用容量受"同时在飞的流式请求数"限制 —— 流式响应结束前连接不可归还,
+    所以池容量按需增长, 不设硬上限, 空闲超时回收。
+    """
+
+    def __init__(self, url: str, idle_timeout: float = 90.0, max_idle: int = 64):
+        p = urllib.parse.urlsplit(url)
+        self.https = p.scheme == "https"
+        self.host = p.hostname or ""
+        self.port = p.port or (443 if self.https else 80)
+        self.path = p.path + (("?" + p.query) if p.query else "")
+        self.idle_timeout = idle_timeout
+        self.max_idle = max_idle
+        self._idle: list[tuple[float, http.client.HTTPConnection]] = []
+        self._lock = threading.Lock()
+        self.reused = 0
+        self.created = 0
+
+    def _new(self) -> http.client.HTTPConnection:
+        cls = (http.client.HTTPSConnection if self.https
+               else http.client.HTTPConnection)
+        c = cls(self.host, self.port, timeout=600)
+        if self.https:
+            ctx = ssl.create_default_context()
+            c = cls(self.host, self.port, timeout=600, context=ctx)
+        with self._lock:
+            self.created += 1
+        return c
+
+    def acquire(self) -> http.client.HTTPConnection:
+        now = time.time()
+        while True:
+            with self._lock:
+                if not self._idle:
+                    break
+                ts, c = self._idle.pop()
+                if now - ts > self.idle_timeout:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                    continue
+                self.reused += 1
+            # 归还回来的连接可能已被对端关闭, 发之前无法预检,
+            # 由调用方在 send 失败时重试一次全新连接 (见 request())
+            return c
+        return self._new()
+
+    def release(self, c: http.client.HTTPConnection, ok: bool = True):
+        if not ok:
+            try:
+                c.close()
+            except Exception:
+                pass
+            return
+        with self._lock:
+            if len(self._idle) < self.max_idle:
+                self._idle.append((time.time(), c))
+                return
+        try:
+            c.close()
+        except Exception:
+            pass
+
+    def stats(self) -> dict:
+        with self._lock:
+            return {"idle": len(self._idle), "reused": self.reused,
+                    "created": self.created}
+
+    def close(self):
+        with self._lock:
+            idle, self._idle = self._idle, []
+        for _ts, c in idle:
+            try:
+                c.close()
+            except Exception:
+                pass
+
+
+# ================================================================ SQLite 存储
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS requests (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  rid            TEXT    NOT NULL,
+  ts             REAL    NOT NULL,
+  model          TEXT    NOT NULL DEFAULT '',
+  stream         INTEGER NOT NULL DEFAULT 0,
+  status         INTEGER,
+  sid            TEXT    DEFAULT '',
+  match_len      INTEGER DEFAULT 0,
+  ttft_ms        REAL,
+  duration_ms    REAL,
+  gen_ms         REAL,
+  speed_tps      REAL,
+  cost_usd       REAL,
+  list_cost_usd  REAL,
+  allowance_usd  REAL,
+  billing_source TEXT    DEFAULT '',
+  prompt_tokens  INTEGER DEFAULT 0,
+  cached_tokens  INTEGER DEFAULT 0,
+  output_tokens  INTEGER DEFAULT 0,
+  reasoning_tokens INTEGER DEFAULT 0,
+  image_count    INTEGER DEFAULT 0,
+  audio_count    INTEGER DEFAULT 0,
+  video_count    INTEGER DEFAULT 0,
+  modalities     TEXT    DEFAULT 'text',
+  error          TEXT    DEFAULT '',
+  in_flight      INTEGER DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
+CREATE INDEX IF NOT EXISTS idx_req_stat  ON requests(status);
+
+CREATE TABLE IF NOT EXISTS models (
+  id            TEXT PRIMARY KEY,
+  name          TEXT,
+  context       INTEGER,
+  max_output    INTEGER,
+  efforts       TEXT,
+  input_mods    TEXT,
+  supports_tools INTEGER,
+  supports_image INTEGER,
+  family        TEXT,
+  go_limit      INTEGER,
+  fetched_at    REAL
+);
+"""
+
+
+class Store:
+    """SQLite 指标库。
+
+    并发设计:
+      - 写: 单连接 + 锁 (SQLite 本身只允许一个写者), 但**不再每次 commit**。
+        commit 是 fsync, 每请求两次 commit 会把写入路径锁死在 ~3.5k op/s
+        (实测), 远低于收益。改为 dirty 标记 + 可被任意读/写路径顺带 flush,
+        外加后台每秒兜底 flush, 崩溃最多丢 1 秒指标 (不影响代理功能)。
+      - 读: 每线程独立只读连接。WAL 下读不阻塞写、写不阻塞读,
+        面板每秒 3 次轮询不会再和请求热路径抢同一把锁。
+        实测面板轮询会把写入吞吐从 3033 打到 561 op/s, 这是必须解决的。
+    """
+
+    FLUSH_INTERVAL = 1.0        # 后台兜底刷盘间隔 (秒)
+    MAX_DIRTY_AGE = 0.5         # 脏数据超过这个年龄, 读路径也会先刷一次
+
+    def __init__(self, path: str = DEFAULT_DB):
+        self.path = path
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(path, check_same_thread=False, timeout=30)
+        self._conn.row_factory = sqlite3.Row
+        self._dirty = False
+        self._dirty_since = 0.0
+        self._local = threading.local()
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(SCHEMA)
+            self._migrate()
+            self._conn.commit()
+        self._stop = threading.Event()
+        self._flusher = threading.Thread(target=self._flush_loop, daemon=True,
+                                         name="store-flusher")
+        self._flusher.start()
+
+    def _flush_loop(self):
+        while not self._stop.wait(self.FLUSH_INTERVAL):
+            try:
+                self.flush(force=True)
+            except Exception as e:
+                sys.stderr.write(f"[proxy] flush 失败: {e}\n")
+
+    def flush(self, force: bool = False):
+        """把未提交的写落盘。force=True 无视年龄阈值 (后台线程/关闭时用)。"""
+        with self._lock:
+            if not self._dirty:
+                return
+            if not force and (time.time() - self._dirty_since) < self.MAX_DIRTY_AGE:
+                return
+            self._conn.commit()
+            self._dirty = False
+
+    def _mark_dirty(self):
+        """必须在持有 self._lock 时调用。"""
+        if not self._dirty:
+            self._dirty = True
+            self._dirty_since = time.time()
+
+    def _reader(self) -> sqlite3.Connection:
+        """每线程一个只读连接, 避免与写锁争用。"""
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True,
+                                check_same_thread=False, timeout=10)
+            c.row_factory = sqlite3.Row
+            try:
+                c.execute("PRAGMA query_only=1")
+            except Exception:
+                pass
+            self._local.conn = c
+        return c
+
+    def close_reader(self):
+        c = getattr(self._local, "conn", None)
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+            self._local.conn = None
+
+    def _migrate(self):
+        """老库补列。SQLite 不支持 ADD COLUMN IF NOT EXISTS, 手工判断。"""
+        have = {r["name"] for r in self._conn.execute("PRAGMA table_info(requests)")}
+        for col, ddl in (("gen_ms", "REAL"), ("speed_tps", "REAL"),
+                         ("cost_usd", "REAL"), ("list_cost_usd", "REAL"),
+                         ("allowance_usd", "REAL"),
+                         ("billing_source", "TEXT DEFAULT ''"),
+                         # 下游身份: 自带 key 的调用方按 key 归类, 便于多个
+                         # 用户/项目共用一个代理时分别看账
+                         ("caller", "TEXT DEFAULT 'default'")):
+            if col not in have:
+                self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
+
+    # -- 写入 -----------------------------------------------------
+    def begin(self, **kw) -> int:
+        cols = ["rid", "ts", "model", "stream", "sid", "match_len",
+                "image_count", "audio_count", "video_count", "modalities",
+                "caller"]
+        vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
+                kw.get("model", ""), 1 if kw.get("stream") else 0,
+                kw.get("sid", ""), kw.get("match_len", 0),
+                kw.get("image_count", 0), kw.get("audio_count", 0),
+                kw.get("video_count", 0), kw.get("modalities", "text"),
+                kw.get("caller", "default")]
+        sql = f"INSERT INTO requests ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})"
+        with self._lock:
+            cur = self._conn.execute(sql, vals)
+            self._mark_dirty()
+            return cur.lastrowid
+
+    def finish(self, rowid: int, **kw):
+        allowed = ("status", "ttft_ms", "duration_ms", "gen_ms", "speed_tps",
+                   "prompt_tokens", "cached_tokens", "output_tokens",
+                   "reasoning_tokens", "cost_usd", "list_cost_usd",
+                   "allowance_usd", "billing_source", "error", "stream")
+        sets, vals = ["in_flight=0"], []
+        for k, v in kw.items():
+            if k in allowed:
+                if k == "stream":
+                    v = 1 if v else 0
+                sets.append(f"{k}=?")
+                vals.append(v)
+
+        # 速度统一在存储层兜底计算, 两条路径都覆盖:
+        #   流式   gen_ms = 首字后到结束的纯生成耗时
+        #   非流式 gen_ms 未提供 -> 用 duration 近似 (TTFT 与总时长大致同位)
+        if "speed_tps" not in kw:
+            out = kw.get("output_tokens") or 0
+            if out:
+                gen = kw.get("gen_ms")
+                if gen is None:
+                    gen = kw.get("duration_ms")
+                if gen and gen > 0:
+                    sets.append("speed_tps=?")
+                    vals.append(out / (gen / 1000.0))
+
+        vals.append(rowid)
+        with self._lock:
+            self._conn.execute(f"UPDATE requests SET {','.join(sets)} WHERE id=?", vals)
+            self._mark_dirty()
+
+    def mark_stale(self):
+        """进程异常退出会留下 in_flight=1 的僵尸行, 启动时收尾。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE requests SET in_flight=0, error=CASE WHEN error='' "
+                "THEN 'interrupted' ELSE error END WHERE in_flight=1")
+            self._conn.commit()
+            self._dirty = False
+
+    # -- 模型目录 -------------------------------------------------
+    def upsert_models(self, items: list):
+        now = time.time()
+        rows = []
+        for m in items:
+            caps = m.get("capabilities") or {}
+            lim = m.get("limit") or {}
+            mods = (m.get("modalities") or {}).get("input") or ["text"]
+            mods = [("image" if x.startswith("image") else
+                     "audio" if x.startswith("audio") else
+                     "video" if x.startswith("video") else "text") for x in mods]
+            mods = sorted(set(mods))
+            rows.append((
+                m.get("id", ""), m.get("name") or m.get("id", ""),
+                lim.get("context"), lim.get("output"),
+                json.dumps((caps.get("reasoning") or {}).get("effort") or []),
+                "+".join(mods),
+                1 if (caps.get("tools") or {}).get("supported") else 0,
+                1 if "image" in mods else 0,
+                m.get("family") or "",
+                ((m.get("go") or {}).get("monthly_usage") or {}).get("go"),
+                now,
+            ))
+        if not rows:
+            return 0
+        with self._lock:
+            self._conn.executemany(
+                "INSERT INTO models (id,name,context,max_output,efforts,input_mods,"
+                "supports_tools,supports_image,family,go_limit,fetched_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET "
+                "name=excluded.name, context=excluded.context, max_output=excluded.max_output,"
+                "efforts=excluded.efforts, input_mods=excluded.input_mods,"
+                "supports_tools=excluded.supports_tools, supports_image=excluded.supports_image,"
+                "family=excluded.family, go_limit=excluded.go_limit, fetched_at=excluded.fetched_at",
+                rows)
+            self._mark_dirty()
+        return len(rows)
+
+    def models(self) -> list:
+        rs = self._reader().execute(
+            "SELECT * FROM models ORDER BY family, id").fetchall()
+        out = []
+        for r in rs:
+            d = dict(r)
+            try:
+                d["efforts"] = json.loads(d.get("efforts") or "[]")
+            except Exception:
+                d["efforts"] = []
+            d["input_mods"] = (d.get("input_mods") or "text").split("+")
+            out.append(d)
+        return out
+
+    # -- 查询 -----------------------------------------------------
+    def period_stats(self, start_ts: float, end_ts: float | None = None,
+                     model: str = "") -> dict:
+        """任意时间区间的聚合。start/end 是绝对时间戳。
+
+        口径:
+          total_tokens = prompt + output (与上游 total_tokens 一致)
+          cached_tokens 是 prompt 的子集, 不重复计入 total
+          预估费用优先用 allowance (Go 实际额度消耗), 缺失时退化到 list_cost
+        """
+        sql = ("SELECT COUNT(*) total,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN prompt_tokens ELSE 0 END) prompt,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cached_tokens ELSE 0 END) cached,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END) output,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN reasoning_tokens ELSE 0 END) reasoning,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN allowance_usd ELSE 0 END) allowance,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN list_cost_usd ELSE 0 END) list_cost,"
+               " SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cost_usd ELSE 0 END) cost,"
+               " COUNT(CASE WHEN status BETWEEN 200 AND 299 AND allowance_usd IS NOT NULL"
+               "            THEN 1 END) allow_rows,"
+               " COUNT(CASE WHEN status BETWEEN 200 AND 299 AND list_cost_usd IS NOT NULL"
+               "            THEN 1 END) list_rows"
+               " FROM requests WHERE ts >= ?")
+        params: list = [start_ts]
+        if end_ts is not None:
+            sql += " AND ts < ?"
+            params.append(end_ts)
+        if model:
+            sql += " AND model = ?"
+            params.append(model)
+        self.flush()            # 脏数据可能还没落盘, 读之前先刷
+        r = self._reader().execute(sql, params).fetchone()
+
+        prompt = r["prompt"] or 0
+        cached = r["cached"] or 0
+        output = r["output"] or 0
+        allow_rows = r["allow_rows"] or 0
+        list_rows = r["list_rows"] or 0
+        allowance = r["allowance"] or 0.0
+        list_cost = r["list_cost"] or 0.0
+
+        # Go 订阅下 cost 恒为 0, 用它做预估会永远显示 0, 所以分优先级
+        if allow_rows:
+            estimate, basis = allowance, "allowance"
+        elif list_rows:
+            estimate, basis = list_cost, "list_cost"
+        else:
+            estimate, basis = 0.0, "none"
+
+        return {
+            "requests": r["total"] or 0,
+            "ok": r["ok"] or 0,
+            "total_tokens": prompt + output,
+            "prompt_tokens": prompt,
+            "cached_tokens": cached,
+            "output_tokens": output,
+            "reasoning_tokens": r["reasoning"] or 0,
+            "cache_rate": (cached / prompt) if prompt else 0.0,
+            "cost_usd": r["cost"] or 0.0,
+            "list_cost_usd": list_cost,
+            "allowance_usd": allowance,
+            "est_cost_usd": estimate,
+            "est_basis": basis,
+            "cost_coverage": (max(allow_rows, list_rows) / (r["ok"] or 1)),
+        }
+
+    @staticmethod
+    def day_bounds(offset_days: int = 0) -> tuple[float, float]:
+        """本地自然日 [00:00, 次日00:00)。offset_days=-1 即昨天。"""
+        lt = time.localtime()
+        y, m, d = lt.tm_year, lt.tm_mon, lt.tm_mday
+        start = time.mktime((y, m, d + offset_days, 0, 0, 0, 0, 0, -1))
+        end = time.mktime((y, m, d + offset_days + 1, 0, 0, 0, 0, 0, -1))
+        return start, end
+
+    @staticmethod
+    def month_bounds(offset_months: int = 0) -> tuple[float, float]:
+        """本地自然月 [1日00:00, 次月1日00:00)。"""
+        lt = time.localtime()
+        y, m = lt.tm_year, lt.tm_mon + offset_months
+        while m <= 0:
+            m += 12
+            y -= 1
+        while m > 12:
+            m -= 12
+            y += 1
+        start = time.mktime((y, m, 1, 0, 0, 0, 0, 0, -1))
+        ny, nm = (y + 1, 1) if m == 12 else (y, m + 1)
+        end = time.mktime((ny, nm, 1, 0, 0, 0, 0, 0, -1))
+        return start, end
+
+    def periods(self, model: str = "") -> dict:
+        """今日 / 昨日 / 本月 / 上月 四组累计, 供面板顶部展示。"""
+        d0, d1 = self.day_bounds(0)
+        y0, y1 = self.day_bounds(-1)
+        m0, m1 = self.month_bounds(0)
+        lm0, lm1 = self.month_bounds(-1)
+        return {
+            "today": {"label": time.strftime("%m-%d", time.localtime(d0)),
+                      **self.period_stats(d0, d1, model)},
+            "yesterday": {"label": time.strftime("%m-%d", time.localtime(y0)),
+                          **self.period_stats(y0, y1, model)},
+            "month": {"label": time.strftime("%Y-%m", time.localtime(m0)),
+                      **self.period_stats(m0, m1, model)},
+            "last_month": {"label": time.strftime("%Y-%m", time.localtime(lm0)),
+                           **self.period_stats(lm0, lm1, model)},
+            "month_elapsed_days": time.localtime().tm_mday,
+        }
+
+    def summary(self, hours: float = 24, model: str = "") -> dict:
+        since = time.time() - hours * 3600
+        where, params = "WHERE ts >= ?", [since]
+        if model:
+            where += " AND model = ?"
+            params.append(model)
+        self.flush()            # 面板要看到最新数据
+        rd = self._reader()
+        r = rd.execute(f"""
+                SELECT COUNT(*) total,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
+                       SUM(CASE WHEN in_flight=1 THEN 1 ELSE 0 END) active,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN prompt_tokens ELSE 0 END) prompt,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cached_tokens ELSE 0 END) cached,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END) output,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN reasoning_tokens ELSE 0 END) reasoning,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN image_count ELSE 0 END) images,
+                       AVG(CASE WHEN status BETWEEN 200 AND 299 AND ttft_ms IS NOT NULL THEN ttft_ms END) ttft,
+                       AVG(CASE WHEN status BETWEEN 200 AND 299 AND duration_ms IS NOT NULL THEN duration_ms END) dur,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END)
+                         / NULLIF(SUM(CASE WHEN status BETWEEN 200 AND 299
+                                           AND output_tokens > 0 AND gen_ms > 0
+                                           THEN gen_ms ELSE 0 END) / 1000.0, 0) tps,
+                       AVG(CASE WHEN status BETWEEN 200 AND 299 AND speed_tps IS NOT NULL THEN speed_tps END) tps_avg,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 AND stream=1 THEN 1 ELSE 0 END) streams,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cost_usd ELSE 0 END) cost,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN list_cost_usd ELSE 0 END) list_cost,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN allowance_usd ELSE 0 END) allowance,
+                       COUNT(CASE WHEN status BETWEEN 200 AND 299 AND list_cost_usd IS NOT NULL THEN 1 END) cost_rows,
+                       MIN(ts) first_ts
+                FROM requests {where}""", params).fetchone()
+        total_all = rd.execute(
+            "SELECT COUNT(*) c FROM requests").fetchone()["c"]
+        db_size = 0
+        try:
+            db_size = os.path.getsize(self.path)
+        except OSError:
+            pass
+        prompt = r["prompt"] or 0
+        cached = r["cached"] or 0
+        return {
+            "window_hours": hours,
+            "total": r["total"] or 0,
+            "ok": r["ok"] or 0,
+            "failed": (r["total"] or 0) - (r["ok"] or 0),
+            "active": r["active"] or 0,
+            "prompt_tokens": prompt,
+            "cached_tokens": cached,
+            "output_tokens": r["output"] or 0,
+            "reasoning_tokens": r["reasoning"] or 0,
+            "image_count": r["images"] or 0,
+            "cache_rate": (cached / prompt) if prompt else 0.0,
+            "avg_ttft_ms": r["ttft"],
+            "avg_duration_ms": r["dur"],
+            # 加权速度 (总输出 / 总生成耗时) 更能代表真实吞吐; 算术平均仅作参考
+            "speed_tps": r["tps"] if r["tps"] is not None else r["tps_avg"],
+            "speed_tps_avg": r["tps_avg"],
+            # 费用: cost=实扣 (Go 额度内恒 0), list_cost=牌价,
+            #       allowance=Go 额度消耗, 这才是"额度用了多少"的真实指标
+            "cost_usd": r["cost"] or 0.0,
+            "list_cost_usd": r["list_cost"] or 0.0,
+            "allowance_usd": r["allowance"] or 0.0,
+            "cost_rows": r["cost_rows"] or 0,
+            "streams": r["streams"] or 0,
+            "rows_all_time": total_all,
+            "db_bytes": db_size,
+            "db_path": self.path,
+            "periods": self.periods(model),
+        }
+
+    def breakdown(self, hours: float = 24) -> list:
+        since = time.time() - hours * 3600
+        self.flush()
+        rs = self._reader().execute("""
+                SELECT model,
+                       COUNT(*) total,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
+                       SUM(prompt_tokens) prompt,
+                       SUM(cached_tokens) cached,
+                       SUM(output_tokens) output,
+                       SUM(image_count) images,
+                       AVG(ttft_ms) ttft,
+                       AVG(duration_ms) dur,
+                       SUM(output_tokens) / NULLIF(
+                         SUM(CASE WHEN output_tokens > 0 AND gen_ms > 0
+                                  THEN gen_ms ELSE 0 END) / 1000.0, 0) tps,
+                       AVG(speed_tps) tps_avg,
+                       SUM(cost_usd) cost,
+                       SUM(list_cost_usd) list_cost,
+                       SUM(allowance_usd) allowance
+                FROM requests WHERE ts >= ?
+                GROUP BY model ORDER BY total DESC""", [since]).fetchall()
+        out = []
+        for r in rs:
+            p, c = r["prompt"] or 0, r["cached"] or 0
+            out.append({
+                "model": r["model"] or "(空)",
+                "total": r["total"] or 0,
+                "ok": r["ok"] or 0,
+                "prompt_tokens": p,
+                "cached_tokens": c,
+                "output_tokens": r["output"] or 0,
+                "image_count": r["images"] or 0,
+                "cache_rate": (c / p) if p else 0.0,
+                "avg_ttft_ms": r["ttft"],
+                "avg_duration_ms": r["dur"],
+                "speed_tps": r["tps"] if r["tps"] is not None else r["tps_avg"],
+                "cost_usd": r["cost"] or 0.0,
+                "list_cost_usd": r["list_cost"] or 0.0,
+                "allowance_usd": r["allowance"] or 0.0,
+            })
+        return out
+
+    def callers(self, hours: float = 24) -> list:
+        """按调用方聚合。
+
+        多人共用一个代理时, '谁在用、用了多少' 是最先要回答的问题。
+        caller 是下游 key 的哈希短码, 不存明文。
+        """
+        since = time.time() - hours * 3600
+        self.flush()
+        rs = self._reader().execute("""
+                SELECT COALESCE(NULLIF(caller, ''), 'default') caller,
+                       COUNT(*) total,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
+                       SUM(prompt_tokens) prompt,
+                       SUM(cached_tokens) cached,
+                       SUM(output_tokens) output,
+                       SUM(allowance_usd) allowance,
+                       MAX(ts) last_ts,
+                       COUNT(DISTINCT model) models,
+                       COUNT(DISTINCT sid) sessions
+                FROM requests WHERE ts >= ?
+                GROUP BY caller ORDER BY total DESC""", [since]).fetchall()
+        return [{
+            "caller": r["caller"],
+            "total": r["total"] or 0,
+            "ok": r["ok"] or 0,
+            "prompt_tokens": r["prompt"] or 0,
+            "cached_tokens": r["cached"] or 0,
+            "output_tokens": r["output"] or 0,
+            "cache_rate": ((r["cached"] or 0) / r["prompt"]) if r["prompt"] else 0.0,
+            "allowance_usd": r["allowance"] or 0.0,
+            "last_ts": r["last_ts"],
+            "models": r["models"] or 0,
+            "sessions": r["sessions"] or 0,
+        } for r in rs]
+
+
+        where, params = [], []
+        if model:
+            where.append("model = ?")
+            params.append(model)
+        if status == "err":
+            where.append("(status IS NULL OR status NOT BETWEEN 200 AND 299)")
+        elif status == "ok":
+            where.append("status BETWEEN 200 AND 299")
+        sql = "SELECT * FROM requests"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(2000, limit)))
+        self.flush()
+        rs = self._reader().execute(sql, params).fetchall()
+        out = []
+        for r in rs:
+            d = dict(r)
+            d["time"] = time.strftime("%H:%M:%S", time.localtime(d["ts"]))
+            p = d.get("prompt_tokens") or 0
+            d["cache_rate"] = ((d.get("cached_tokens") or 0) / p) if p else 0.0
+            out.append(d)
+        return out
+
+    def export_csv(self, hours: float = 24) -> bytes:
+        since = time.time() - hours * 3600
+        self.flush()
+        rs = self._reader().execute(
+            "SELECT * FROM requests WHERE ts >= ? ORDER BY id DESC", [since]).fetchall()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["时间", "模型", "流式", "状态", "首字ms", "持续ms", "生成ms",
+                    "速度t/s", "输入", "缓存命中", "命中率", "输出", "推理",
+                    "实扣USD", "牌价USD", "额度USD", "计费来源",
+                    "图片", "模态", "会话", "匹配", "错误"])
+        for r in rs:
+            p, c = r["prompt_tokens"] or 0, r["cached_tokens"] or 0
+            w.writerow([
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
+                r["model"], "是" if r["stream"] else "否", r["status"] or "",
+                None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
+                None if r["duration_ms"] is None else round(r["duration_ms"], 1),
+                None if r["gen_ms"] is None else round(r["gen_ms"], 1),
+                None if r["speed_tps"] is None else round(r["speed_tps"], 2),
+                p, c, f"{(c / p * 100):.1f}%" if p else "",
+                r["output_tokens"],
+                r["reasoning_tokens"],
+                r["cost_usd"], r["list_cost_usd"], r["allowance_usd"],
+                r["billing_source"],
+                r["image_count"], r["modalities"],
+                r["sid"], r["match_len"], r["error"],
+            ])
+        return ("\ufeff" + buf.getvalue()).encode("utf-8")  # BOM 让 Excel 正确识别中文
+
+    def close(self):
+        self._stop.set()
+        try:
+            self.flush(force=True)
+        except Exception:
+            pass
+        self.close_reader()
+        with self._lock:
+            self._conn.close()
+
+
+# ================================================================ 模型目录同步
+
+class ModelCatalog:
+    """从上游拉模型目录并落库; 失败不阻塞服务。"""
+
+    def __init__(self, store: Store, api_key: str):
+        self.store = store
+        self.api_key = api_key
+        self.last_error = ""
+        self.last_sync = 0.0
+
+    def sync(self, key: str = "") -> int:
+        """同步模型目录。key 为空时用自己的, 也为空就跳过 (不报错)。
+
+        服务端没配 key (纯下游自带模式) 时这里拉到东西才奇怪,
+        所以静默返回 0, 不打扰用户。
+        """
+        k = (key or self.api_key or "").strip()
+        if not k:
+            self.last_error = "no key"
+            return 0
+        req = urllib.request.Request(UPSTREAM_MODELS, headers={
+            "Authorization": f"Bearer {k}",
+            "User-Agent": UA, "Accept-Encoding": "identity",
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = json.loads(r.read())
+            items = data.get("data") or []
+            n = self.store.upsert_models(items)
+            self.last_sync = time.time()
+            self.last_error = ""
+            return n
+        except Exception as e:
+            self.last_error = str(e)
+            sys.stderr.write(f"[proxy] 模型目录同步失败: {e}\n")
+            return 0
+
+
+# ================================================================ 面板
+
+DASHBOARD = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OpenCode Go 转发面板</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1e222b; --line:#2a2f3a;
+  --fg:#e6e9ef; --dim:#8b93a3; --accent:#4d9fff; --ok:#3ecf8e;
+  --warn:#f5a524; --err:#f34d4d; --mono:ui-monospace,SFMono-Regular,"Cascadia Code",Consolas,monospace;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+  font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+header{padding:14px 22px;border-bottom:1px solid var(--line);display:flex;
+  align-items:center;gap:12px;background:var(--panel);flex-wrap:wrap}
+h1{font-size:15px;margin:0;font-weight:600;letter-spacing:.3px}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--err);box-shadow:0 0 8px currentColor}
+.dot.on{background:var(--ok)}
+.meta{margin-left:auto;font:12px/1.5 var(--mono);color:var(--dim)}
+.ctl{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:12px 22px 0}
+select,button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);
+  border-radius:7px;padding:6px 10px;font:12px var(--mono);outline:none}
+select:hover,button:hover{border-color:var(--accent)}
+button{cursor:pointer}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(158px,1fr));
+  gap:12px;padding:14px 22px}
+.periods{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:14px 22px 0}
+@media(max-width:820px){.periods{grid-template-columns:1fr}}
+.pcard{background:linear-gradient(180deg,#1a2029,#171a21);border:1px solid var(--line);
+  border-radius:12px;padding:14px 17px}
+.ph{display:flex;align-items:baseline;gap:9px;margin-bottom:11px}
+.ptitle{font-size:13px;font-weight:600;letter-spacing:.4px}
+.pdate{font:11px var(--mono);color:var(--dim);margin-left:auto}
+.pgrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+.pitem .pk{font-size:10.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.6px}
+.pitem .pv{font:600 18px/1.35 var(--mono);margin-top:3px;font-variant-numeric:tabular-nums}
+.pitem .pv.money{color:var(--ok)}
+.pfoot{margin-top:10px;padding-top:9px;border-top:1px dashed var(--line);
+  font:11px var(--mono);color:var(--dim);display:flex;gap:14px;flex-wrap:wrap}
+.pfoot b{color:var(--fg);font-weight:600}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
+.card .k{font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.7px}
+.card .v{font:600 21px/1.3 var(--mono);margin-top:6px;font-variant-numeric:tabular-nums}
+.card .u{font-size:12px;color:var(--dim);font-weight:400;margin-left:3px}
+.card.hl .v{color:var(--accent)} .card.good .v{color:var(--ok)}
+section{padding:0 22px 22px}
+h2{font-size:12px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px;
+  margin:16px 0 9px;font-weight:600}
+table{width:100%;border-collapse:collapse;font:12px/1.5 var(--mono);
+  background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+th{background:var(--panel2);color:var(--dim);font-weight:600;text-align:right;
+  padding:9px 11px;white-space:nowrap;font-size:11px;
+  text-transform:uppercase;letter-spacing:.5px}
+th:first-child,td:first-child,th.l,td.l{text-align:left}
+td{padding:8px 11px;border-top:1px solid var(--line);text-align:right;
+  font-variant-numeric:tabular-nums;white-space:nowrap}
+tbody tr:hover{background:var(--panel2)}
+.num{color:var(--fg)} .dim{color:var(--dim)}
+.ok{color:var(--ok)} .warn{color:var(--warn)} .err{color:var(--err)}
+.pill{display:inline-block;padding:1px 7px;border-radius:99px;font-size:11px;
+  border:1px solid var(--line)}
+.pill.s{color:var(--accent);border-color:#2b4a73;background:#16243a}
+.pill.n{color:var(--dim)}
+.pill.mm{color:#c084fc;border-color:#4c3070;background:#241a33}
+.bar{height:4px;border-radius:2px;background:var(--line);overflow:hidden;
+  width:56px;display:inline-block;vertical-align:middle;margin-right:6px}
+.bar i{display:block;height:100%;background:var(--ok)}
+.empty{text-align:center;color:var(--dim);padding:34px 0}
+.flash{animation:f .8s ease-out}
+@keyframes f{from{background:#1d3a2c}to{background:transparent}}
+.scroll{max-height:none}
+</style></head><body>
+
+<header>
+  <span class="dot" id="dot"></span>
+  <h1>OpenCode Go · 转发面板</h1>
+  <span class="meta" id="meta">连接中…</span>
+</header>
+
+<div class="ctl">
+  <select id="f-hours">
+    <option value="1">最近 1 小时</option>
+    <option value="6">最近 6 小时</option>
+    <option value="24" selected>最近 24 小时</option>
+    <option value="168">最近 7 天</option>
+    <option value="8760">全部</option>
+  </select>
+  <select id="f-model"><option value="">全部模型</option></select>
+  <select id="f-status">
+    <option value="">全部状态</option>
+    <option value="ok">仅成功</option>
+    <option value="err">仅失败</option>
+  </select>
+  <button id="btn-csv">导出 CSV</button>
+  <button id="btn-sync">同步模型目录</button>
+</div>
+
+<div class="periods">
+  <div class="pcard">
+    <div class="ph"><span class="ptitle">今日</span><span class="pdate" id="p-today-date"></span></div>
+    <div class="pgrid">
+      <div class="pitem"><div class="pk">请求</div><div class="pv" id="p-today-req">0</div></div>
+      <div class="pitem"><div class="pk">Token 总数</div><div class="pv" id="p-today-tok">0</div></div>
+      <div class="pitem"><div class="pk">预估费用</div><div class="pv money" id="p-today-cost">—</div></div>
+    </div>
+    <div class="pfoot" id="p-today-foot"></div>
+  </div>
+  <div class="pcard">
+    <div class="ph"><span class="ptitle">本月</span><span class="pdate" id="p-month-date"></span></div>
+    <div class="pgrid">
+      <div class="pitem"><div class="pk">请求</div><div class="pv" id="p-month-req">0</div></div>
+      <div class="pitem"><div class="pk">Token 总数</div><div class="pv" id="p-month-tok">0</div></div>
+      <div class="pitem"><div class="pk">预估费用</div><div class="pv money" id="p-month-cost">—</div></div>
+    </div>
+    <div class="pfoot" id="p-month-foot"></div>
+  </div>
+</div>
+
+<div class="cards">
+  <div class="card hl"><div class="k">窗口请求数</div><div class="v" id="c-total">0</div></div>
+  <div class="card good"><div class="k">缓存命中率</div><div class="v" id="c-rate">0.0<span class="u">%</span></div></div>
+  <div class="card good"><div class="k">平均速度</div><div class="v" id="c-tps">—</div></div>
+  <div class="card"><div class="k">输出 Token</div><div class="v" id="c-out">0<span class="u">M</span></div></div>
+  <div class="card"><div class="k">缓存命中 Token</div><div class="v" id="c-cached">0<span class="u">M</span></div></div>
+  <div class="card"><div class="k">额度消耗 (Go)</div><div class="v" id="c-allow">0<span class="u">$</span></div></div>
+  <div class="card"><div class="k">牌价总额</div><div class="v" id="c-list">0<span class="u">$</span></div></div>
+  <div class="card"><div class="k">平均首字</div><div class="v" id="c-ttft">—</div></div>
+  <div class="card"><div class="k">平均持续</div><div class="v" id="c-dur">—</div></div>
+  <div class="card"><div class="k">图片数</div><div class="v" id="c-img">0</div></div>
+  <div class="card"><div class="k">进行中</div><div class="v" id="c-active">0</div></div>
+</div>
+
+<section>
+  <h2>逐模型汇总</h2>
+  <table>
+    <thead><tr>
+      <th class="l">模型</th><th>请求</th><th>成功</th>
+      <th>速度 t/s</th><th>输出</th><th>命中</th><th>命中率</th><th>输入</th>
+      <th>额度$</th><th>牌价$</th><th>图片</th><th>平均首字</th><th>平均持续</th>
+    </tr></thead>
+    <tbody id="rows-model"><tr><td colspan="13" class="empty">暂无数据</td></tr></tbody>
+  </table>
+</section>
+
+<section>
+  <h2>请求明细</h2>
+  <table>
+    <thead><tr>
+      <th class="l">时间</th><th class="l">模型</th><th class="l">模式</th>
+      <th>状态</th><th>首字</th><th>持续</th><th>速度 t/s</th>
+      <th>输出</th><th>命中</th><th>命中率</th>
+      <th>输入</th><th>推理</th><th>额度$</th>
+      <th class="l">模态</th><th class="l">会话/匹配</th>
+    </tr></thead>
+    <tbody id="rows"><tr><td colspan="15" class="empty">等待请求…</td></tr></tbody>
+  </table>
+</section>
+
+<script>
+const fmtM = n => { const v=n/1e6;
+  if(!v) return '0';
+  if(v<0.001) return v.toFixed(6);
+  if(v<1) return v.toFixed(4);
+  return v.toFixed(3); };
+const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'] : [String(Math.round(n)),'ms']);
+// 美元金额: 小额用更多小数, 便于看清每次请求的真实成本
+const money = v => {
+  if(v==null) return '—';
+  if(v===0) return '0';
+  const a=Math.abs(v);
+  if(a<0.0001) return v.toExponential(1).replace('e','e');
+  if(a<0.01)   return v.toFixed(5);
+  if(a<1)      return v.toFixed(4);
+  return v.toFixed(2); };
+const setCard = (id,parts)=>{document.getElementById(id).innerHTML=
+  parts[0]+(parts[1]?`<span class="u">${parts[1]}</span>`:'');};
+const esc = s => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot'}[c]));
+
+let lastTop=null, modelList=[];
+
+function q(){ return {
+  hours: document.getElementById('f-hours').value,
+  model: document.getElementById('f-model').value,
+  status: document.getElementById('f-status').value }; }
+
+async function loadModels(){
+  try{
+    const ms = await fetch('/api/models').then(r=>r.json());
+    modelList = ms;
+    const sel = document.getElementById('f-model');
+    const cur = sel.value;
+    sel.innerHTML = '<option value="">全部模型</option>' + ms.map(m=>
+      `<option value="${esc(m.id)}">${esc(m.name||m.id)}
+        <span>${(m.input_mods||[]).includes('image')?' · 视觉':''}</span></option>`).join('');
+    sel.value = cur;
+  }catch(e){}
+}
+
+async function tick(){
+  const {hours,model,status}=q();
+  try{
+    const qs = `hours=${hours}&model=${encodeURIComponent(model)}`;
+    const [s,b,r] = await Promise.all([
+      fetch('/api/summary?'+qs).then(x=>x.json()),
+      fetch('/api/breakdown?hours='+hours).then(x=>x.json()),
+      fetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`).then(x=>x.json())
+    ]);
+    document.getElementById('dot').classList.add('on');
+    document.getElementById('meta').textContent =
+      `成功 ${s.ok} / 失败 ${s.failed} · 库 ${(s.db_bytes/1024/1024).toFixed(2)}MB · 累计 ${s.rows_all_time} 条`;
+
+    // ---- 今日 / 本月 汇总 ----
+    const P = s.periods || {};
+    const tokFmt = n => {
+      if(!n) return '0';
+      if(n<1000) return String(n);
+      if(n<1e6)  return (n/1e3).toFixed(1)+'<span class="u">K</span>';
+      return (n/1e6).toFixed(3)+'<span class="u">M</span>'; };
+    const money2 = v => v==null?'—':money(v)+'<span class="u">$</span>';
+    const fillPeriod = (key, id) => {
+      const p = P[key]; if(!p) return;
+      document.getElementById(`p-${id}-req`).textContent = p.requests;
+      document.getElementById(`p-${id}-tok`).innerHTML = tokFmt(p.total_tokens);
+      document.getElementById(`p-${id}-cost`).innerHTML = money2(p.est_cost_usd);
+      const basis = p.est_basis==='allowance' ? '按 Go 额度实际消耗'
+                  : p.est_basis==='list_cost' ? '按模型牌价估算' : '无费用数据';
+      document.getElementById(`p-${id}-foot`).innerHTML =
+        `输入 <b>${p.prompt_tokens.toLocaleString()}</b>` +
+        ` · 输出 <b>${p.output_tokens.toLocaleString()}</b>` +
+        ` · 命中率 <b>${(p.cache_rate*100).toFixed(1)}%</b>` +
+        ` · <span>${basis}${p.cost_coverage<0.999?` (${(p.cost_coverage*100).toFixed(0)}% 请求有费用数据)`:''}</span>`;
+    };
+    if(P.today){
+      document.getElementById('p-today-date').textContent = P.today.label;
+      fillPeriod('today','today');
+    }
+    if(P.month){
+      document.getElementById('p-month-date').textContent =
+        `${P.month.label} · 第 ${P.month_elapsed_days} 天`;
+      fillPeriod('month','month');
+    }
+
+    document.getElementById('c-total').textContent=s.total;
+    document.getElementById('c-rate').innerHTML=(s.cache_rate*100).toFixed(1)+'<span class="u">%</span>';
+    document.getElementById('c-out').innerHTML=fmtM(s.output_tokens)+'<span class="u">M</span>';
+    document.getElementById('c-cached').innerHTML=fmtM(s.cached_tokens)+'<span class="u">M</span>';
+    document.getElementById('c-tps').innerHTML = s.speed_tps==null?'—':`${s.speed_tps.toFixed(1)}<span class="u">t/s</span>`;
+    document.getElementById('c-allow').innerHTML = money(s.allowance_usd)+'<span class="u">$</span>';
+    document.getElementById('c-list').innerHTML  = money(s.list_cost_usd)+'<span class="u">$</span>';
+    setCard('c-ttft',durParts(s.avg_ttft_ms));
+    setCard('c-dur',durParts(s.avg_duration_ms));
+    document.getElementById('c-img').textContent=s.image_count;
+    document.getElementById('c-active').textContent=s.active;
+
+    const mb=document.getElementById('rows-model');
+    mb.innerHTML = b.length ? b.map(x=>{
+      const rate=x.cache_rate*100;
+      return `<tr>
+        <td class="l">${esc(x.model)}</td>
+        <td>${x.total}</td><td class="ok">${x.ok}</td>
+        <td class="${x.speed_tps?'ok':'dim'}">${x.speed_tps?x.speed_tps.toFixed(1):'—'}</td>
+        <td class="num">${fmtM(x.output_tokens)}</td>
+        <td class="${x.cached_tokens?'ok':'dim'}">${fmtM(x.cached_tokens)}</td>
+        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
+        <td class="dim">${x.prompt_tokens}</td>
+        <td class="dim">${x.allowance_usd?money(x.allowance_usd):'—'}</td>
+        <td class="dim">${x.list_cost_usd?money(x.list_cost_usd):'—'}</td>
+        <td class="${x.image_count?'':'dim'}">${x.image_count||0}</td>
+        <td>${durParts(x.avg_ttft_ms)[0]}${durParts(x.avg_ttft_ms)[1]}</td>
+        <td>${durParts(x.avg_duration_ms)[0]}${durParts(x.avg_duration_ms)[1]}</td>
+      </tr>`;}).join('') : '<tr><td colspan="13" class="empty">暂无数据</td></tr>';
+
+    const tb=document.getElementById('rows');
+    if(!r.length){ tb.innerHTML='<tr><td colspan="15" class="empty">暂无记录</td></tr>'; return; }
+    const isNew = lastTop && r[0] && r[0].rid !== lastTop;
+    tb.innerHTML=r.map((x,i)=>{
+      const inflight = x.in_flight===1;
+      const cls = inflight?'warn':(x.status>=200&&x.status<300?'ok':'err');
+      const st = inflight?'···':(x.status??'—');
+      const rate = x.cache_rate*100;
+      const mm = (x.modalities||'text');
+      const multi = mm!=='text';
+      return `<tr class="${i===0&&isNew?'flash':''}">
+        <td class="l dim">${esc(x.time)}</td>
+        <td class="l">${esc(x.model)}</td>
+        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span></td>
+        <td class="${cls}">${st}</td>
+        <td class="${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
+        <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
+        <td class="${x.speed_tps?'ok':'dim'}">${inflight?'<span class="dim">…</span>':(x.speed_tps?x.speed_tps.toFixed(1):'—')}</td>
+        <td class="num">${x.output_tokens?fmtM(x.output_tokens):'<span class=dim>0</span>'}</td>
+        <td class="${x.cached_tokens?'ok':'dim'}">${x.cached_tokens?fmtM(x.cached_tokens):'0'}</td>
+        <td class="${rate>0?'ok':'dim'}"><span class="bar"><i style="width:${Math.min(100,rate)}%"></i></span>${rate.toFixed(1)}%</td>
+        <td class="dim">${x.prompt_tokens||0}</td>
+        <td class="dim">${x.reasoning_tokens||0}</td>
+        <td class="${x.allowance_usd?'':'dim'}">${x.allowance_usd?money(x.allowance_usd):(x.list_cost_usd?money(x.list_cost_usd):'—')}</td>
+        <td class="l">${multi?`<span class="pill mm">${esc(mm)}</span>`:'<span class="dim">text</span>'}</td>
+        <td class="l dim">${x.sid?x.sid.slice(4,14):''}<span class="dim"> / ${x.match_len??0}</span></td>
+      </tr>`;}).join('');
+    if(r[0]) lastTop=r[0].rid;
+  }catch(e){
+    document.getElementById('dot').classList.remove('on');
+    document.getElementById('meta').textContent='连接中断，重试中…';
+  }
+}
+
+document.getElementById('btn-csv').onclick=()=>{
+  const {hours}=q(); location.href='/api/export.csv?hours='+hours; };
+document.getElementById('btn-sync').onclick=async()=>{
+  const b=document.getElementById('btn-sync'); b.textContent='同步中…'; b.disabled=true;
+  try{ const r=await fetch('/api/sync-models',{method:'POST'}).then(x=>x.json());
+       b.textContent = r.ok ? `已同步 ${r.count}` : '同步失败'; await loadModels(); }
+  catch(e){ b.textContent='同步失败'; }
+  setTimeout(()=>{b.textContent='同步模型目录';b.disabled=false;},1500); };
+
+['f-hours','f-model','f-status'].forEach(id=>
+  document.getElementById(id).addEventListener('change',tick));
+
+loadModels().then(tick);
+setInterval(tick, 1000);
+</script>
+</body></html>"""
+
+
+# ================================================================ HTTP
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    api_key = ""
+    registry: SessionRegistry | None = None
+    store: Store | None = None
+    catalog: ModelCatalog | None = None
+    cache_diag: CacheDiag | None = None
+    debug = False
+
+    def log_message(self, fmt, *a):
+        if self.debug:
+            sys.stderr.write("[proxy] " + (fmt % a) + "\n")
+
+    def handle(self):
+        """吞掉客户端断连。
+
+        基类 handle() 会让 ConnectionResetError 冒到 socketserver,
+        每个断连打印 ~15 行 traceback。客户端取消请求、超时、流式读到一半
+        关页面都会触发, 并发下 stderr 会被刷屏, 且格式化本身要耗 CPU。
+        这里静默忽略 —— 断连是正常现象, 不是错误。
+        """
+        try:
+            super().handle()
+        except (ConnectionResetError, ConnectionAbortedError,
+                BrokenPipeError, TimeoutError):
+            pass
+        except Exception as e:
+            if self.debug:
+                sys.stderr.write(f"[proxy] handler 异常: {e!r}\n")
+
+    def _log_diag(self, diag, usage: dict, ttft, dur, status: int):
+        """缓存诊断落日志。格式一行一条, 便于 grep 与事后统计。
+
+        每行都带 verdict 标签, 直接回答"这轮为什么没命中":
+          [CACHE] ok      sid=.. hit=92% prompt=1394 cached=1280 | cached 增长
+          [CACHE] MISS!   sid=.. hit=0%  prompt=2399 cached=0    | 缓存从有到无
+                          ^ 分叉@0 role=system '当前时间: 19:16…'
+        """
+        if diag is None or self.cache_diag is None:
+            return
+        try:
+            d = self.cache_diag.record(diag, usage, ttft, dur)
+        except Exception:
+            return
+        hit = d["hit"]
+        v = d["verdict"]
+        # 分级: 只有"本该命中却没命中"才算故障。
+        # 首轮和短 prompt 的 miss 是物理规律, 不是 bug —— 曾经它们
+        # 也被打成 MISS! 加双重告警, 导致真故障被自己的噪音淹没。
+        if "破坏" in v or "下降" in v or "前缀被改写" in v:
+            severity = "alert"
+        elif d["first_turn"] or d["prompt"] <= 1024:
+            severity = "info"
+        elif d["cached"] == 0:
+            severity = "warn"          # 持续 miss, 值得看但不一定是 bug
+        else:
+            severity = "ok"
+        tag = {"alert": "MISS!", "info": "init", "warn": "MISS!",
+               "ok": "ok"}[severity]
+        line = (f"[CACHE] {tag:<5} sid={d['sid'][:16]} "
+                f"hit={hit*100:5.1f}% prompt={d['prompt']:<6} "
+                f"cached={d['cached']:<6} msgs={d['msgs']}"
+                f"({d.get('prev_msgs') if d.get('prev_msgs') is not None else '-'}) ")
+        if d.get("diverge_at") is not None:
+            line += f"分叉@{d['diverge_at']} {d['diverge_text']} "
+        elif d.get("diverge_reason"):
+            line += f"{d['diverge_reason']} "
+        if d.get("sid_changed"):
+            line += "[sid已变] "
+        self._emit(line + f"| {v}")
+        # 只有确认是缓存被破坏时才额外打醒目告警。
+        if severity == "alert":
+            prev_c = d.get("prev_cached")
+            self._emit(f"[CACHE] !!!! sid={d['sid'][:16]} 前缀失效 -> 本轮全额计费 "
+                       f"(prompt={d['prompt']} cached={d['cached']} "
+                       f"上轮={prev_c})")
+            if d.get("diverge_text"):
+                self._emit(f"[CACHE] !!!! 分叉位置: 第 {d['diverge_at']} 条消息 "
+                           f"{d['diverge_text']}")
+                if d["diverge_at"] == 0:
+                    self._emit("[CACHE] !!!! 首条即分叉: 整条前缀作废, "
+                               "这是最坏情况")
+
+    def _emit(self, line: str):
+        """一条日志同时进 stdout 和日志文件。
+
+        必须落文件: 用户会长时间挂着用 WorkBuddy, 控制台内容一滚就没了,
+        事后无法复盘"哪一轮缓存掉了"。写文件也让控制台窗口可以最小化。
+        """
+        sys.stdout.write(line + "\n")
+        sys.stdout.flush()
+        f = getattr(self, "log_file", None)
+        if f is not None:
+            try:
+                f.write(f"{time.strftime('%m-%d %H:%M:%S')} {line}\n")
+                f.flush()
+            except Exception:
+                pass
+
+    def _send(self, code: int, body: bytes, ctype: str, extra: dict | None = None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code: int, payload):
+        body = payload if isinstance(payload, bytes) else json.dumps(
+            payload, ensure_ascii=False).encode()
+        self._send(code, body, "application/json; charset=utf-8")
+
+    def _err(self, code: int, msg: str, typ: str = "proxy_error"):
+        self._json(code, {"error": {"type": typ, "message": msg}})
+
+    @staticmethod
+    def _qs(path: str) -> dict:
+        if "?" not in path:
+            return {}
+        from urllib.parse import parse_qs
+        return {k: v[0] for k, v in parse_qs(path.split("?", 1)[1]).items()}
+
+    def _f(self, qs, k, d, cast=float):
+        try:
+            return cast(qs.get(k, d))
+        except (TypeError, ValueError):
+            return d
+
+    # -- GET ------------------------------------------------------
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        qs = self._qs(self.path)
+
+        if path in ("/", "/index.html"):
+            self._send(200, DASHBOARD.encode(), "text/html; charset=utf-8")
+            return
+
+        if path == "/api/summary":
+            s = self.store.summary(self._f(qs, "hours", 24), qs.get("model", ""))
+            s.update(self.registry.stats() if self.registry else {})
+            self._json(200, s)
+            return
+
+        if path == "/api/breakdown":
+            self._json(200, self.store.breakdown(self._f(qs, "hours", 24)))
+            return
+
+        if path == "/api/callers":
+            self._json(200, self.store.callers(self._f(qs, "hours", 24)))
+            return
+
+        if path == "/api/cache-report":
+            rep = self.cache_diag.report() if self.cache_diag else {"total": 0}
+            rep["recent"] = (self.cache_diag.events[-40:]
+                             if self.cache_diag else [])
+            self._json(200, rep)
+            return
+
+        if path == "/api/periods":
+            self._json(200, self.store.periods(qs.get("model", "")))
+            return
+
+        if path == "/api/requests":
+            self._json(200, self.store.requests(
+                self._f(qs, "limit", 200, int), qs.get("model", ""), qs.get("status", "")))
+            return
+
+        if path == "/api/models":
+            self._json(200, self.store.models())
+            return
+
+        if path == "/api/export.csv":
+            data = self.store.export_csv(self._f(qs, "hours", 24))
+            name = time.strftime("opencode-%Y%m%d-%H%M%S.csv")
+            self._send(200, data, "text/csv; charset=utf-8",
+                       {"Content-Disposition": f'attachment; filename="{name}"'})
+            return
+
+        if path == "/health":
+            self._json(200, {"ok": True,
+                             "sessions": self.registry.size() if self.registry else 0,
+                             "pool": self.pool.stats() if self.pool else {},
+                             "db": self.store.path if self.store else ""})
+            return
+
+        if path.startswith("/v1/models"):
+            # 模型列表同样接受下游 key。没有可用 key 时退化为本地缓存目录,
+            # 这样客户端在没配 key 时也能先看到模型再决定用哪个 (而不是直接 401)。
+            mk, _caller, _err = resolve_credentials(
+                self.headers.get("Authorization", ""), self.api_key)
+            if mk:
+                try:
+                    req = urllib.request.Request(UPSTREAM_MODELS, headers={
+                        "Authorization": f"Bearer {mk}",
+                        "User-Agent": UA, "Accept-Encoding": "identity"})
+                    with urllib.request.urlopen(req, timeout=30) as r:
+                        data = r.read()
+                    self.store.upsert_models(json.loads(data).get("data") or [])
+                    self._json(200, data)
+                    return
+                except Exception:
+                    # 上游不可达 / key 无权限 -> 落到本地缓存, 不阻断客户端
+                    pass
+            cached = self.store.models()
+            self._json(200, {"object": "list", "data": cached})
+            return
+
+        self._err(404, "not found")
+
+    # -- POST -----------------------------------------------------
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+
+        if path == "/api/sync-models":
+            n = self.catalog.sync()
+            self._json(200, {"ok": n > 0, "count": n, "error": self.catalog.last_error})
+            return
+
+        if path not in ("/v1/chat/completions", "/chat/completions"):
+            self._err(404, "not found")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw or b"{}")
+        except Exception as e:
+            self._err(400, f"invalid json: {e}", "invalid_request_error")
+            return
+        if not isinstance(body, dict):
+            self._err(400, "body must be a JSON object", "invalid_request_error")
+            return
+
+        # 凭据: 下游自带优先, 否则用服务端默认。每个请求独立解析,
+        # 不放全局状态 —— 否则并发时 A 的 key 会被 B 用掉。
+        up_key, caller, key_err = resolve_credentials(
+            self.headers.get("Authorization", ""), self.api_key)
+        if not up_key:
+            self._err(401, key_err, "authentication_error")
+            return
+
+        override = body.pop("session_id", None) or body.pop("session", None)
+        stream = bool(body.get("stream"))
+        model = str(body.get("model") or "")
+        mod = _scan_modalities(body.get("messages"))
+
+        if isinstance(override, str) and override.strip():
+            sid, mlen = override.strip(), -1
+            sig = ()
+        else:
+            sig = self.registry.build_sig(body.get("messages"))
+            sid, mlen = self.registry.resolve(sig, model)
+
+        # 缓存诊断: 与同会话上一轮比对, 找出前缀在哪一条分叉。
+        # 只在能看到完整消息时有效 (override 模式没有 sig, 跳过)。
+        # 关键: 这里传的是**原始字节指纹** (strip=False), 不是会话指纹。
+        # 会话指纹会把时间戳归一化掉, 恰好掩盖"因为时间变了所以上游 miss"
+        # 这个最常见的缓存破坏原因。
+        diag = None
+        if sig and self.cache_diag is not None:
+            try:
+                diag = self.cache_diag.compare(
+                    sid, self.cache_diag.raw_sig(body.get("messages")),
+                    body.get("messages") or [], model)
+            except Exception as e:
+                if self.debug:
+                    sys.stderr.write(f"[proxy] 诊断异常: {e!r}\n")
+
+        # 流式必须显式要 usage, 否则拿不到 token / 缓存数据
+        if stream:
+            so = body.get("stream_options")
+            if not isinstance(so, dict):
+                so = {}
+            so["include_usage"] = True
+            body["stream_options"] = so
+
+        rid = uuid.uuid4().hex[:10]
+        rowid = self.store.begin(rid=rid, model=model, stream=stream, sid=sid,
+                                 match_len=mlen, image_count=mod["count"],
+                                 audio_count=mod["audio"], video_count=mod["video"],
+                                 modalities=mod["modalities"], caller=caller)
+        t0 = time.perf_counter()
+
+        if self.debug:
+            sys.stderr.write(f"[proxy] {model} stream={stream} mod={mod['modalities']} "
+                             f"sid={sid[:18]}.. match={mlen} caller={caller}\n")
+
+        headers = {
+            "Authorization": f"Bearer {up_key}",
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream, application/json" if stream else "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": UA,
+            "x-opencode-session": sid,
+        }
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+
+        # 连接池: 省掉每次 ~370ms 的 TLS 握手。
+        # 复用连接可能已被对端 keep-alive 超时关闭。
+        #
+        # 重试的代价必须说清: 如果请求已经发出去、上游已经开始生成, 再重试
+        # 就会让上游做第二次生成 -> **双倍 token 消耗**。
+        # 所以只在"确定请求没被上游处理"时才重试:
+        #   BrokenPipe / ConnectionReset / ConnectionAborted 发生在 send 阶段,
+        #   对端是死连接, 请求体根本没送达 -> 安全;
+        #   RemoteDisconnected / BadStatusLine 发生在 getresponse 阶段,
+        #   请求可能已被接收处理 -> 不重试, 直接报错。
+        conn = None
+        resp = None
+        last_err = None
+        for attempt in (0, 1):
+            c = self.pool.acquire()
+            sent = False
+            try:
+                c.request("POST", self.pool.path, body=payload, headers=headers)
+                sent = True          # 请求已写出, 此后失败一律不重试
+                resp = c.getresponse()
+                conn = c
+                break
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError) as e:
+                self.pool.release(c, ok=False)
+                last_err = e
+                if sent or attempt == 1:
+                    break
+                continue
+            except (http.client.RemoteDisconnected,
+                    http.client.BadStatusLine) as e:
+                # 请求可能已送达并计费, 重试会二次扣费 -> 不重试
+                self.pool.release(c, ok=False)
+                last_err = e
+                break
+            except urllib.error.HTTPError as e:      # 理论上不会走到, 保底
+                self.pool.release(c, ok=False)
+                last_err = e
+                break
+            except Exception as e:
+                self.pool.release(c, ok=False)
+                last_err = e
+                break
+
+        if resp is None:
+            self.store.finish(rowid, status=502,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              error=str(last_err))
+            self._err(502, f"upstream unreachable: {last_err}")
+            return
+
+        status = resp.status
+        ctype = resp.headers.get("Content-Type", "application/json")
+
+        # 非 2xx: 上游错误体通常是 JSON, 读完整个 body 后连接可复用
+        if not (200 <= status < 300):
+            try:
+                detail = resp.read() or b"{}"
+            except Exception:
+                detail = b"{}"
+            self.pool.release(conn, ok=True)
+            self.store.finish(rowid, status=status,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              error=_extract_error(detail))
+            self._json(status, detail)
+            return
+
+        # -- 非流式 (或上游对 stream 请求回了 JSON) --
+        if not stream or "event-stream" not in (ctype or ""):
+            try:
+                data = resp.read()
+            finally:
+                self.pool.release(conn, ok=True)
+            el = (time.perf_counter() - t0) * 1000
+            usage = _parse_usage_bytes(data)
+            # 非流式没有逐字输出, 无法分离首字与生成期。
+            # 口径: TTFT 记为总耗时 (拿到完整结果才算"首字"),
+            #       gen_ms 同样取总耗时 -> 速度 = output/总耗时,
+            #       这是非流式唯一可解释的吞吐 (端到端), 会略低于流式纯解码速度。
+            self.store.finish(rowid, status=status, duration_ms=el, ttft_ms=el,
+                              gen_ms=el, **usage)
+            self._log_diag(diag, usage, el, el, status)
+            self._send(200, data, ctype or "application/json")
+            return
+
+        # -- 流式: 连接要等流结束才能归还 --
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        ttft = None
+        tail = b""        # 只留尾部, 用于事后提取 usage
+        probe = b""       # 首字探测旁路, 不影响下发
+        seen = False
+        conn_ok = False
+        try:
+            while True:
+                chunk = resp.read1(65536)
+                if not chunk:
+                    break
+                if not seen:
+                    probe += chunk
+                    while b"\n" in probe:
+                        line, probe = probe.split(b"\n", 1)
+                        if _sse_has_content(line):
+                            seen = True
+                            ttft = (time.perf_counter() - t0) * 1000
+                            break
+                    if not seen and len(probe) > (1 << 20):
+                        seen = True
+                        ttft = (time.perf_counter() - t0) * 1000
+                    if seen:
+                        probe = b""
+                tail = (tail + chunk)[-16384:]
+                self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
+                self.wfile.flush()
+
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            conn_ok = True
+            end_ms = (time.perf_counter() - t0) * 1000
+            # 流式: 纯生成耗时 = 总耗时 - 首字耗时, 这才是解码速度的真实分母
+            gen = (end_ms - ttft) if ttft is not None else end_ms
+            usage = _scan_usage(tail)
+            self.store.finish(rowid, status=status, duration_ms=end_ms,
+                              ttft_ms=ttft, gen_ms=max(gen, 1.0), **usage)
+            self._log_diag(diag, usage, ttft, end_ms, status)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # Windows 上客户端中途关连接抛的是 ConnectionAbortedError
+            # (WinError 10053), 它不在上面的元组里就会落到通用分支,
+            # 被记成上游的 200 —— 把"用户取消"算成"成功",
+            # 污染成功率、token 与费用统计。必须显式归到 499。
+            self.store.finish(rowid, status=499,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              ttft_ms=ttft, error="client disconnected")
+            return
+        except TimeoutError:
+            # 读上游超时: 没拿到完整响应, 不能算成功
+            self.store.finish(rowid, status=504,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              ttft_ms=ttft, error="upstream stream timeout")
+            return
+        except Exception as e:
+            self.store.finish(rowid, status=status,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              ttft_ms=ttft, error=f"stream aborted: {e}")
+            try:
+                msg = json.dumps({"error": {"message": f"proxy stream aborted: {e}"}})
+                pl = f"data: {msg}\n\n".encode()
+                self.wfile.write(b"%X\r\n%s\r\n" % (len(pl), pl))
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except Exception:
+                pass
+        finally:
+            # 流未正常读完 (客户端断开/异常) 时连接状态不确定, 直接丢弃
+            self.pool.release(conn, ok=conn_ok)
+
+
+# ================================================================ 解析
+
+def _extract_error(detail: bytes) -> str:
+    try:
+        d = json.loads(detail)
+        e = d.get("error")
+        if isinstance(e, dict):
+            return str(e.get("message") or e.get("type") or "")[:200]
+        return str(e)[:200]
+    except Exception:
+        return detail[:200].decode("utf-8", "replace")
+
+
+def _usage_from_obj(d: dict) -> dict:
+    """解析用量 + 费用。
+
+    费用字段口径 (见 docs/console/api/inference#cost):
+      usage.cost              -> 实际向你计费的美元; Go 额度内为 0
+      usage.opencode.list_cost-> 按模型牌价算的美元 (含峰时/长上下文溢价)
+      usage.opencode.allowance-> 仅 Go: 本次消耗了多少额度美元
+      usage.opencode.billing_source -> free/balance/go/go-plus/byok
+    注意: 部分模型不带 opencode 块 (如 deepseek-v4-pro), 此时费用留空而非记 0,
+          以便和"确实免费"区分开。
+    """
+    u = d.get("usage") or {}
+    pdet = u.get("prompt_tokens_details") or {}
+    cdet = u.get("completion_tokens_details") or {}
+    oc = u.get("opencode") or {}
+
+    cost = u.get("cost")
+    return {
+        "prompt_tokens": u.get("prompt_tokens") or 0,
+        "cached_tokens": pdet.get("cached_tokens") or 0,
+        "output_tokens": u.get("completion_tokens") or 0,
+        "reasoning_tokens": cdet.get("reasoning_tokens") or 0,
+        "cost_usd": cost if isinstance(cost, (int, float)) else None,
+        "list_cost_usd": oc.get("list_cost"),
+        "allowance_usd": oc.get("allowance"),
+        "billing_source": oc.get("billing_source") or "",
+    }
+
+
+def _parse_usage_bytes(data: bytes) -> dict:
+    try:
+        return _usage_from_obj(json.loads(data))
+    except Exception:
+        return {}
+
+
+def _sse_has_content(line: bytes) -> bool:
+    if not line.startswith(b"data:"):
+        return False
+    payload = line[5:].strip()
+    if payload in (b"", b"[DONE]"):
+        return False
+    try:
+        d = json.loads(payload)
+    except Exception:
+        return False
+    for ch in d.get("choices") or []:
+        dl = ch.get("delta") or {}
+        if dl.get("content") or dl.get("reasoning_content") or dl.get("tool_calls"):
+            return True
+    return False
+
+
+def _scan_usage(tail: bytes) -> dict:
+    if not tail:
+        return {}
+    for raw in reversed(tail.split(b"\n")):
+        raw = raw.strip()
+        if not raw.startswith(b"data:"):
+            continue
+        payload = raw[5:].strip()
+        if payload in (b"", b"[DONE]"):
+            continue
+        try:
+            d = json.loads(payload)
+        except Exception:
+            continue
+        if d.get("usage"):
+            return _usage_from_obj(d)
+    return {}
+
+
+# ================================================================ 主程序
+
+def _make_stdout_safe():
+    """让 stdout 永远不会因为编码问题崩溃。
+
+    Windows 中文版 cmd 的默认代码页是 936 (GBK), 而模型返回的内容里
+    完全可能出现 GBK 无法表示的字符 (emoji、其它语种、U+FFFD 替换符)。
+    一旦 print 到这类字符就会抛 UnicodeEncodeError —— 而这条路径
+    通常发生在上游已经开始计费之后, 直接让整个请求失败。
+    实测: PYTHONIOENCODING=gbk 下输出 U+FFFD 必然崩溃。
+
+    所以把 stdout/stderr 的编码错误处理改成 replace: 不崩溃,
+    无法显示的字符变成 ?, 日志的其余部分照常保留。
+    """
+    for name in ("stdout", "stderr"):
+        s = getattr(sys, name, None)
+        if s is None:
+            continue
+        try:
+            s.reconfigure(errors="replace")      # Python 3.7+
+            continue
+        except Exception:
+            pass
+        try:                                     # 兜底: 包一层
+            buf = getattr(s, "buffer", None)
+            if buf is not None:
+                setattr(sys, name, io.TextIOWrapper(
+                    buf, encoding=s.encoding or "utf-8",
+                    errors="replace", line_buffering=True))
+        except Exception:
+            pass
+
+
+def main():
+    _make_stdout_safe()
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8787")))
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--db", default=os.environ.get("METRICS_DB", DEFAULT_DB))
+    ap.add_argument("--session-mode", choices=["prefix", "first-user", "off"],
+                    default="prefix")
+    ap.add_argument("--max-sessions", type=int, default=1024)
+    ap.add_argument("--no-strip", action="store_true")
+    ap.add_argument("--no-sync", action="store_true", help="启动时不拉模型目录")
+    ap.add_argument("--require-key", action="store_true",
+                    help="要求客户端必须自带 API Key (忽略服务端默认 key)")
+    ap.add_argument("--debug", action="store_true")
+    ap.add_argument("--log-file", default=os.environ.get("PROXY_LOG", ""),
+                    help="缓存诊断日志落盘路径 (默认不落盘, 只输出到控制台)")
+    args = ap.parse_args()
+
+    # key 是可选的: 不配也能启动, 此时完全依赖下游自带 key。
+    # 这样同一个代理既能单机自用 (配一个默认 key 省事), 也能给多人共用
+    # (谁的 key 谁负责), 还能接任意 OpenAI 兼容中转。
+    key = os.environ.get("OPENCODE_API_KEY", "").strip()
+    if args.require_key:
+        key = ""      # 强制走下游自带 key 分支
+    if not key:
+        print("[proxy] 未配置 OPENCODE_API_KEY: 仅接受下游自带 API Key")
+        print("[proxy]   客户端需在 Authorization: Bearer <key> 里提供")
+    else:
+        print("[proxy] 已配置默认 key: 下游未提供 key 时使用它; "
+              "提供了则优先用下游的")
+
+    store = Store(args.db)
+    store.mark_stale()
+    catalog = ModelCatalog(store, key)
+    if not args.no_sync:
+        n = catalog.sync()
+        if n:
+            print(f"[proxy] 模型目录已同步 {n} 个")
+
+    cls = {"prefix": SessionRegistry, "first-user": FirstUserRegistry,
+           "off": OffRegistry}[args.session_mode]
+
+    Handler.api_key = key
+    Handler.debug = args.debug
+    Handler.store = store
+    Handler.catalog = catalog
+    Handler.pool = UpstreamPool(UPSTREAM)
+    Handler.cache_diag = CacheDiag()
+    Handler.registry = cls(max_entries=args.max_sessions, strip=not args.no_strip)
+
+    # 诊断日志落文件: 长时间挂着运行时, 控制台内容会被刷掉, 事后无法复盘。
+    Handler.log_file = None
+    if args.log_file:
+        try:
+            Handler.log_file = open(args.log_file, "a", encoding="utf-8", buffering=1)
+        except Exception as e:
+            print(f"[proxy] 日志文件打开失败, 仅输出到控制台: {e}")
+
+    ThreadingHTTPServer.daemon_threads = True
+    ThreadingHTTPServer.allow_reuse_address = True
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+
+    base = f"http://{args.host}:{args.port}"
+    banner = [
+        f"[proxy] 监听     {base}   (v4 / sqlite)",
+        f"[proxy] 面板     {base}/",
+        f"[proxy] 数据库   {args.db}",
+        f"[proxy] 会话     mode={args.session_mode} max={args.max_sessions}",
+        f"[proxy] 模型地址 {base}/v1/chat/completions",
+        f"[proxy] 缓存诊断 已开启"
+        + (f" -> {args.log_file}" if Handler.log_file else " (仅控制台)"),
+    ]
+    for b in banner:
+        print(b)
+    if Handler.log_file:
+        # 启动分隔线: 长时间运行时能看出"这里是哪次重启之后的数据"
+        Handler.log_file.write(
+            f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} 启动 "
+            f"port={args.port} db={args.db} =====\n")
+        Handler.log_file.flush()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[proxy] bye")
+        store.close()
+
+
+if __name__ == "__main__":
+    main()
