@@ -35,6 +35,13 @@ OpenCode Go -> OpenAI 兼容本地转发层  (v4)
     流式会自动注入 stream_options.include_usage=true, 否则上游不吐 usage
 """
 
+# 让注解变成字符串, 不参与运行时求值。
+# 原因: 下面用了 tuple[...] / dict[...] 这类 PEP 585 写法, 它们在 3.9 之前
+# 会在**定义函数时**就抛 TypeError: 'type' object is not subscriptable ——
+# 也就是说 3.8 上连 import 都过不去, 而不是等到调用才报错。
+# 这一行让代码在 3.8 上照常运行, 同时不必把注解改成 typing.Tuple。
+from __future__ import annotations
+
 import argparse
 import csv
 import hashlib

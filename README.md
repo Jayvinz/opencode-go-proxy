@@ -390,6 +390,27 @@ python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
 Use this to verify the diagnosis logic, or to develop without touching your
 real account.
 
+### The CI checks, runnable locally
+
+CI runs the same three scripts on Linux, macOS and Windows against Python 3.8
+and 3.12. You can run all of them yourself — none of them need a key or network
+access:
+
+```bash
+python scripts/ci_stdlib_only.py          # no third-party imports anywhere
+python scripts/ci_e2e_cache.py            # spins up both mocks, asserts reuse
+PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
+```
+
+`ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health
+endpoint instead of sleeping a fixed amount, and tears both down on the way out.
+It exits non-zero if the second call doesn't report cached tokens.
+
+> Python 3.8 support is load-bearing, not aspirational. Annotations like
+> `dict[str, int]` raise `TypeError` at function-definition time on 3.8, so
+> every file that uses them carries `from __future__ import annotations`. CI
+> fails on a missing one rather than leaving it for a 3.8 user to discover.
+
 ---
 
 ## Security

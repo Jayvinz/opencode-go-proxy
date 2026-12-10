@@ -5,6 +5,9 @@
   - prompt 总量 < 1024 不给缓存
 这样能在不烧真额度的情况下确认代理的诊断判断是否准确。
 """
+# PEP 585 注解 (dict[...]) 在 3.8 上会直接报错, 靠这行推迟求值。
+from __future__ import annotations
+
 import argparse
 import json
 import time

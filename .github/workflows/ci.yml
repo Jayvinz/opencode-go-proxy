@@ -28,111 +28,71 @@ jobs:
         run: |
           python -m py_compile proxy.py analyze_cache.py bench.py \
             bench_live.py mock_upstream.py mock_cache_upstream.py
+          python -m py_compile scripts/ci_stdlib_only.py \
+            scripts/ci_e2e_cache.py scripts/ci_gbk_stdout.py
 
-      - name: Verify zero third-party dependencies
+      # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
+      # annotations like `dict[str, int]` raise TypeError at definition time
+      # on 3.8, so a missing `from __future__ import annotations` breaks
+      # import on that interpreter only. This step makes that failure local.
+      - name: PEP 585 annotations must be deferred
         shell: bash
         run: |
-          # The whole point of this project is stdlib-only. Fail loudly
-          # if anything outside the standard library sneaks in.
           python - <<'PY'
-          import ast, sys, pathlib
-          stdlib = set(sys.stdlib_module_names)
+          import ast, pathlib
+          GENERIC = {"tuple", "list", "dict", "set", "frozenset", "type"}
           files = ["proxy.py", "analyze_cache.py", "bench.py",
                    "bench_live.py", "mock_upstream.py",
                    "mock_cache_upstream.py"]
           bad = []
           for f in files:
               tree = ast.parse(pathlib.Path(f).read_text(encoding="utf-8"))
+              future_ok = any(
+                  isinstance(n, ast.ImportFrom) and n.module == "__future__"
+                  and any(a.name == "annotations" for a in n.names)
+                  for n in tree.body)
               for node in ast.walk(tree):
-                  names = []
-                  if isinstance(node, ast.Import):
-                      names = [a.name.split(".")[0] for a in node.names]
-                  elif isinstance(node, ast.ImportFrom) and node.module \
-                          and node.level == 0:
-                      names = [node.module.split(".")[0]]
-                  for n in names:
-                      if n not in stdlib:
-                          bad.append(f"{f}: {n}")
+                  anns = []
+                  if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                      if node.returns:
+                          anns.append(node.returns)
+                      anns += [a.annotation for a in node.args.args
+                               if a.annotation]
+                  elif isinstance(node, ast.AnnAssign) and node.annotation:
+                      anns.append(node.annotation)
+                  for a in anns:
+                      if isinstance(a, ast.Subscript) \
+                              and isinstance(a.value, ast.Name) \
+                              and a.value.id in GENERIC and not future_ok:
+                          bad.append("%s:%d" % (f, node.lineno))
           if bad:
-              print("third-party imports found:")
+              print("generic annotations without 'from __future__ import "
+                    "annotations' would break on Python 3.8:")
               for b in bad:
                   print("  " + b)
-              sys.exit(1)
-          print("OK: stdlib only")
+              raise SystemExit(1)
+          print("OK: annotations deferred")
           PY
 
-      - name: Start proxy against mock upstream
+      - name: Verify zero third-party dependencies
         shell: bash
-        run: |
-          python mock_cache_upstream.py --port 8899 &
-          sleep 2
-          OPENCODE_API_KEY=dummy \
-          OPENCODE_UPSTREAM=http://127.0.0.1:8899/v1/chat/completions \
-          OPENCODE_UPSTREAM_MODELS=http://127.0.0.1:8899/v1/models \
-          python proxy.py --port 8792 --db ./ci.db --no-sync \
-            --log-file ci.log &
-          sleep 4
-          curl -sf http://127.0.0.1:8792/health
+        run: python scripts/ci_stdlib_only.py
 
-      - name: Send a request and assert cache reuse
+      # Kept as a single step: GitHub tears down the process group when a
+      # step ends, so a server started with `&` in one step is dead by the
+      # next. The script starts both processes, asserts, and cleans up.
+      - name: End-to-end cache reuse against mock upstream
         shell: bash
-        run: |
-          python - <<'PY'
-          import json, time, urllib.request
-
-          URL = "http://127.0.0.1:8792/v1/chat/completions"
-          body = "prefix cache verification text. " * 300
-          msgs = [{"role": "system", "content": "You are helpful."},
-                  {"role": "user", "content": body}]
-
-          def call():
-              data = json.dumps({"model": "mock-m", "messages": msgs,
-                                 "stream": False}).encode()
-              req = urllib.request.Request(
-                  URL, data=data,
-                  headers={"Content-Type": "application/json"})
-              with urllib.request.urlopen(req, timeout=30) as r:
-                  return json.loads(r.read())["usage"]
-
-          first = call()
-          time.sleep(1)
-          second = call()
-
-          cached = (second.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
-          print("first :", first)
-          print("second:", second)
-
-          # First turn is a miss by definition; second must hit.
-          assert cached > 0, f"expected cache reuse on second call, got {cached}"
-          print(f"OK: second call reused {cached} cached tokens")
-          PY
-
-      - name: Check diagnosis log format
-        shell: bash
-        run: |
-          echo "--- ci.log ---"
-          cat ci.log || true
-          grep -q "\[CACHE\]" ci.log || { echo "no [CACHE] lines emitted"; exit 1; }
-          grep -q "前缀正常复用\|reused" ci.log || \
-            echo "note: no reuse verdict line (timing dependent)"
-          echo "OK: log format present"
+        run: python scripts/ci_e2e_cache.py
 
       - name: Unicode output on GBK console
         if: runner.os == 'Windows'
         shell: bash
-        run: |
-          # Regression guard: Windows consoles default to GBK, and unencodable
-          # characters must not crash the process.
-          PYTHONIOENCODING=gbk python - <<'PY'
-          import importlib.util
-          spec = importlib.util.spec_from_file_location("px", "proxy.py")
-          px = importlib.util.module_from_spec(spec)
-          spec.loader.exec_module(px)
-          px._make_stdout_safe()
-          print("unsupported: \ufffd emoji: 🚀 chinese: 中文")
-          print("OK: did not crash")
-          PY
+        run: PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py
 
       - name: Shell script syntax
         if: runner.os != 'Windows'
-        run: bash -n scripts/start.sh && echo "OK: start.sh parses"
+        shell: bash
+        run: |
+          bash -n scripts/start.sh
+          echo "OK: start.sh parses"

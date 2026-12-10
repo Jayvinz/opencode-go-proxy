@@ -375,6 +375,25 @@ python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
 
 用来验证诊断逻辑，或者在不碰真实账户的情况下开发。
 
+### CI 跑的那几个脚本，本地也能跑
+
+CI 在 Linux / macOS / Windows 上分别用 Python 3.8 和 3.12 跑下面三个脚本。
+你也可以直接跑 —— 都不需要 key，也不联网：
+
+```bash
+python scripts/ci_stdlib_only.py          # 全项目不引入任何第三方库
+python scripts/ci_e2e_cache.py            # 自己拉起两个 mock，断言缓存复用
+PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
+```
+
+`ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，
+结束时无条件清理进程。第二轮没拿到 cached token 就以非零码退出。
+
+> Python 3.8 支持不是写着好看的。`dict[str, int]` 这类注解在 3.8 上会在
+> **定义函数时**就抛 `TypeError`，所以用到它们的文件都带了
+> `from __future__ import annotations`。CI 会在缺失时直接失败，
+> 而不是留给 3.8 用户去踩。
+
 ---
 
 ## 安全说明

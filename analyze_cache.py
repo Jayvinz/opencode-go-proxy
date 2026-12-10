@@ -12,6 +12,9 @@
                  可能是前缀一直在变, 也可能是总量始终没跨过缓存块。
   3. 首轮/短 prompt 的 miss —— 物理规律, 不算问题。
 """
+# PEP 585 注解 (dict[...]) 在 3.8 上会直接报错, 靠这行推迟求值。
+from __future__ import annotations
+
 import argparse
 import os
 import sqlite3
