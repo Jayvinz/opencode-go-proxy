@@ -397,27 +397,83 @@ def _owner_details(pid: int) -> dict:
                         info["cmd"] = cells[3]
                     break
     else:
-        # --- POSIX: ps 一次拿全 comm / args / 启动时间 ---
-        # `lstart` 依赖 locale, 但我们不解析它, 只原样展示。
-        text = _run(["ps", "-o", "comm=,args=,lstart=", "-p", str(pid)])
-        line = text.strip()
-        if line:
-            info["name"] = line.split()[0]
-            info["cmd"] = line
-            # lstart 形如 "Wed Dec 10 21:25:11 2026", 取最后 5 段。
-            toks = line.rsplit(None, 5)
-            if len(toks) == 6:
-                info["started"] = toks[-5]
-            # 从 args 里回推 exe: 绝对路径的第一段就是它。
-            first = line.split()[1] if len(line.split()) > 1 else ""
-            if first.startswith("/"):
-                info["exe"] = first
-            else:
-                try:
-                    info["exe"] = os.readlink("/proc/%d/exe" % pid)
-                except OSError:
-                    pass
+        # --- POSIX: /proc 优先, ps 兜底 ---
+        # /proc 比 ps 更值得依赖: 精简镜像里 ps 可能是 busybox 版本、字段名
+        # 支持不全, 而 /proc 是内核接口, 格式稳定。
+        try:
+            with open("/proc/%d/comm" % pid, "r") as fh:
+                info["name"] = fh.read().strip()
+        except OSError:
+            pass
+        try:
+            with open("/proc/%d/cmdline" % pid, "rb") as fh:
+                raw = fh.read()
+            # cmdline 是 NUL 分隔的; 末尾那个 NUL 会产生一个空串。
+            args = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+            if args:
+                info["cmd"] = " ".join(args)
+                if not info["name"]:
+                    info["name"] = os.path.basename(args[0])
+        except OSError:
+            pass
+        try:
+            info["exe"] = os.readlink("/proc/%d/exe" % pid)
+        except OSError:
+            pass
+        # 启动时间: 读 /proc/<pid>/stat 第 22 字段 (starttime, 单位 tick),
+        # 再配合 btime 换算成墙钟。这比解析 ps 的 lstart 可靠 —— 后者受
+        # locale 影响, 而且字段里有空格, 切分很容易错位。
+        info["started"] = _proc_start_time(pid)
+        # 全都拿不到 (比如没有 /proc) 才退到 ps。
+        if not (info["name"] or info["cmd"]):
+            text = _run(["ps", "-o", "comm=,args=", "-p", str(pid)])
+            line = text.strip()
+            if line:
+                info["name"] = line.split()[0]
+                info["cmd"] = line
     return info
+
+
+def _proc_start_time(pid: int) -> str:
+    """从 /proc/<pid>/stat 算出进程启动的墙钟时间。
+
+    stat 里第 22 个字段是进程启动后经过的时钟 tick 数, 需要:
+        btime (系统启动时刻, 来自 /proc/stat 的 btime 行)
+        + starttime / HZ
+    才算得出绝对时间。HZ 在用户态拿不到标准接口, 用 os.sysconf 尽力取,
+    取不到就按 100 试 (Linux 上绝大多数发行版都是 100)。算错也没关系 ——
+    这个值只用于给人参考, 不该让它把整条报错搞崩。
+    """
+    try:
+        with open("/proc/%d/stat" % pid, "r") as fh:
+            fields = fh.read()
+        # comm 字段可能含空格和右括号, 所以从最后一个 ')' 之后开始切,
+        # 否则字段会错位 —— 这是解析 stat 的经典坑。
+        rest = fields[fields.rindex(")") + 1:].split()
+        # rest[0] 是 state (总第 3 字段), 所以 starttime (第 22) 是 rest[19]
+        starttime = int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return ""
+    btime = 0
+    try:
+        with open("/proc/stat", "r") as fh:
+            for line in fh:
+                if line.startswith("btime "):
+                    btime = int(line.split()[1])
+                    break
+    except (OSError, ValueError):
+        return ""
+    if not btime:
+        return ""
+    try:
+        hz = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError, AttributeError):
+        hz = 100
+    try:
+        when = btime + (starttime / max(1, hz))
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(when))
+    except (ValueError, OSError):
+        return ""
 
 
 def _fmt_cim_time(raw: str) -> str:
@@ -471,6 +527,17 @@ def port_is_free(host: str, port: int) -> str:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except (AttributeError, OSError):
                 pass
+        else:
+            # POSIX 上必须开 SO_REUSEADDR, 和真正要 bind 的 server 保持一致。
+            # 否则刚被杀掉的实例会让端口处于 TIME_WAIT (可达 60 秒), 探测
+            # 报"被占用", 于是用户重启服务会失败 —— 而实际上没有任何进程
+            # 在监听。POSIX 的 SO_REUSEADDR 只忽略 TIME_WAIT 残留, 不会
+            # 让两个**活跃**监听者共存 (那需要 SO_REUSEPORT), 所以开了
+            # 也不影响冲突检测。已实测: 有活跃监听者时仍然 bind 失败。
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            except (AttributeError, OSError):
+                pass
         s.bind((host, port))
         return ""        # 绑定成功 = 没人占
     except OSError as e:
@@ -484,6 +551,75 @@ def port_is_free(host: str, port: int) -> str:
                 s.close()
             except Exception:
                 pass
+
+
+def _proc_listener_pids(port: int) -> list:
+    """从 /proc 里找出监听该端口的 PID。没有 /proc 就返回 []。
+
+    为什么不只靠 lsof: 很多精简发行版和容器镜像 (python:slim, alpine,
+    distroless) **根本没装 lsof**。实测在 python:3.11-slim 里只能拿到
+    空列表, 于是报错退化成"无法定位占用进程" —— 而那是最该给出信息的时候。
+    /proc 是内核自己提供的, 只要有 /proc 就能用, 无需任何外部命令。
+
+    /proc/net/tcp 里本地地址是 "0100007F:AF10" 这种形式: 大写十六进制的
+    地址:端口, 端口要按十六进制解析。
+    """
+    pids = []
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name, "r") as fh:
+                next(fh, None)          # 跳过表头
+                for line in fh:
+                    f = line.split()
+                    if len(f) < 10:
+                        continue
+                    # f[1]=local, f[3]=state, f[9]=inode
+                    # state 0A = TCP_LISTEN
+                    if f[3] != "0A":
+                        continue
+                    try:
+                        lport = int(f[1].rsplit(":", 1)[1], 16)
+                    except (IndexError, ValueError):
+                        continue
+                    if lport != port:
+                        continue
+                    inode = f[9]
+                    pid = _pid_of_socket_inode(inode)
+                    if pid and pid not in pids:
+                        pids.append(pid)
+        except OSError:
+            continue
+    return pids
+
+
+def _pid_of_socket_inode(inode: str) -> str:
+    """反查哪个进程持有这个 socket inode。
+
+    /proc/<pid>/fd/* 是指向 "socket:[<inode>]" 的符号链接, 逐个比对即可。
+    遍历所有进程听起来重, 但只在启动失败时走一次, 而且读目录比启动
+    PowerShell/lsof 便宜得多。
+    """
+    if not inode or inode == "0":
+        return ""
+    target = "socket:[%s]" % inode
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return ""
+    for ent in entries:
+        if not ent.isdigit():
+            continue
+        fd_dir = "/proc/%s/fd" % ent
+        try:
+            for fd in os.listdir(fd_dir):
+                try:
+                    if os.readlink(os.path.join(fd_dir, fd)) == target:
+                        return ent
+                except OSError:
+                    continue        # 权限不足或 fd 已关闭
+        except OSError:
+            continue
+    return ""
 
 
 def _listener_pids(port: int) -> list:
@@ -512,12 +648,16 @@ def _listener_pids(port: int) -> list:
                 if pid not in pids:
                     pids.append(pid)
         else:
-            r = subprocess.run(
-                ["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
-                capture_output=True, timeout=8)
-            for tok in r.stdout.decode("utf-8", "replace").split():
-                if tok.isdigit() and tok not in pids:
-                    pids.append(tok)
+            # /proc 优先: 不依赖任何外部命令, 精简镜像里也有。
+            pids = _proc_listener_pids(port)
+            if not pids:
+                # 没有 /proc (少见, 如某些 BSD/macOS) 才退到 lsof。
+                r = subprocess.run(
+                    ["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+                    capture_output=True, timeout=8)
+                for tok in r.stdout.decode("utf-8", "replace").split():
+                    if tok.isdigit() and tok not in pids:
+                        pids.append(tok)
     except Exception:
         pass
     return pids
@@ -3253,9 +3393,20 @@ def main():
             print(f"[proxy] 日志文件打开失败, 仅输出到控制台: {e}")
 
     ThreadingHTTPServer.daemon_threads = True
-    # 不用 allow_reuse_address: Windows 上它允许两个进程绑同一端口,
-    # 连接会被随机分发, 表现为"面板时好时坏"。独占绑定让冲突直接失败。
-    ThreadingHTTPServer.allow_reuse_address = False
+    # SO_REUSEADDR 在 Windows 和 POSIX 上是**两种相反的东西**, 不能一刀切:
+    #
+    #   Windows: 它允许两个进程绑定同一地址端口, 两个都成功, 连接被随机
+    #     分给其中一个。这正是"面板时好时坏"那个 bug 的成因 —— 一个实例
+    #     还在跑旧代码。所以 Windows 上必须关掉它。
+    #   POSIX: 它只允许绑到处于 TIME_WAIT 的端口 (对端先关导致连接残留),
+    #     不允许两个**活跃**的监听者共存。若关掉, 刚被杀掉的实例会让端口
+    #     在 TIME_WAIT 期间(可达 60 秒)无法重绑 —— 表现是"重启服务失败",
+    #     而 CI 里反复重启同一端口的测试会直接挂掉。实测过: 一律关掉之后
+    #     ci_access_key 在 ubuntu 上 "proxy did not come up"。
+    #
+    # 冲突检测靠下面的 port_is_free(): Windows 用 SO_EXCLUSIVEADDRUSE,
+    # POSIX 用不带 reuse 的 bind, 两边的语义都正确。
+    ThreadingHTTPServer.allow_reuse_address = (os.name != "nt")
 
     # 先探端口, 占用了就明确报错、写日志、退出。
     # 为什么必须在 create_server 之前做:

@@ -254,12 +254,21 @@ def test_source_guards():
     print("\n[3] 源码层面的防线")
     src = PROXY.read_text(encoding="utf-8", errors="replace")
 
-    # 这条是那个"双实例静默共存"bug 的直接开关。改回 True 意味着
-    # Windows 上两个进程能绑同一端口, 冲突不再暴露。
-    ok("allow_reuse_address 未被设为 True",
+    # 这条是那个"双实例静默共存"bug 的直接开关。语义在两个平台上相反:
+    #   Windows 上必须关 (否则两个进程能绑同一端口, 冲突不再暴露)
+    #   POSIX 上必须开 (否则 TIME_WAIT 期间重绑失败, 重启服务会失败)
+    # 所以断言的是"按平台分流", 不是某个固定值。
+    ok("allow_reuse_address 未被无条件设为 True",
        "allow_reuse_address = True" not in src)
-    ok("显式关闭了 allow_reuse_address",
-       "allow_reuse_address = False" in src)
+    ok("按平台设置 allow_reuse_address",
+       'allow_reuse_address = (os.name != "nt")' in src)
+
+    # POSIX 侧的 PID 查找不能只依赖 lsof: python:slim / alpine / distroless
+    # 里没有它, 而那时恰恰最需要报出占用者。实测过这个失败 —— 报错退化成
+    # "无法定位占用进程"。
+    ok("POSIX 走 /proc 找 PID", "_proc_listener_pids" in src)
+    ok("/proc 优先于 lsof",
+       src.find("_proc_listener_pids(port)") < src.find('"lsof"'))
 
     # 探测必须在创建 server 之前, 否则 OSError 先抛出, 报告没机会跑。
     i_probe = src.find("port_is_free(args.host, args.port)")
