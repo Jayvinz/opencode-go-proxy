@@ -121,6 +121,13 @@ jobs:
         shell: bash
         run: python scripts/ci_port_busy.py
 
+      # Costs are printed in the dashboard, and tiny ones (1e-5) used to come
+      # out as "1.3e-5". Fixed-point only, 5 decimals max, but never rounded
+      # down to 0 -- showing a paid request as free is worse than ugly.
+      - name: Cost formatting
+        shell: bash
+        run: python scripts/ci_money_format.py
+
       # Generates (but does not register) the systemd unit / launchd plist /
       # Windows launcher, so a quoting or XML bug fails here rather than on a
       # user's first `autostart.py install`.

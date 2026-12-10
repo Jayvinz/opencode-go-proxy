@@ -2272,15 +2272,21 @@ const fmtM = n => { const v=n/1e6;
   if(v<1) return v.toFixed(4);
   return v.toFixed(3); };
 const durParts = n => n==null ? ['—',''] : (n>=1000 ? [(n/1000).toFixed(2),'s'] : [String(Math.round(n)),'ms']);
-// 美元金额: 小额用更多小数, 便于看清每次请求的真实成本
+// 美元金额: 定点小数, 最多 5 位, 去掉末位的 0。
+//   不用科学计数法: 单次成本常在 1e-5 量级, "1.3e-5" 与 "2.1e-5" 哪个大
+//   要靠心算, 而 "0.000013" 与 "0.000021" 一眼就能比。
+//   唯一例外是低于 1e-5 的值 —— 5 位会四舍五入成 0.00000, 那是把收费
+//   显示成免费, 比不美观严重得多; 实测库里有 6.12e-06 这样的记录。
+//   这类值补到第一位有效数字为止。
 const money = v => {
   if(v==null) return '—';
   if(v===0) return '0';
   const a=Math.abs(v);
-  if(a<0.0001) return v.toExponential(1).replace('e','e');
-  if(a<0.01)   return v.toFixed(5);
-  if(a<1)      return v.toFixed(4);
-  return v.toFixed(2); };
+  let d=5;
+  while(d<9 && a<Math.pow(10,-d)) d++;
+  let s=v.toFixed(d);
+  if(s.indexOf('.')>=0) s=s.replace(/0+$/,'').replace(/\.$/,'');
+  return s; };
 const setCard = (id,parts)=>{document.getElementById(id).innerHTML=
   parts[0]+(parts[1]?`<span class="u">${parts[1]}</span>`:'');};
 const esc = s => String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot'}[c]));
