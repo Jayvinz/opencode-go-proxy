@@ -8,9 +8,9 @@
 零依赖。单文件。Python 3.8+。
 
 ```
-你的客户端 ──▶ http://127.0.0.1:8787/v1/chat/completions ──▶ opencode.ai
+你的客户端 ──▶ http://127.0.0.1:45104/v1/chat/completions ──▶ opencode.ai
                         │
-                        ├─ 看板     http://127.0.0.1:8787/
+                        ├─ 看板     http://127.0.0.1:45104/
                         └─ 指标库   metrics.db (SQLite, 重启不丢)
 ```
 
@@ -65,24 +65,24 @@ scripts\start.bat
 也可以直接跑脚本，三个系统通用：
 
 ```bash
-python3 proxy.py --port 8787 --log-file cache.log
+python3 proxy.py --port 45104 --log-file cache.log
 ```
 
 正常会看到：
 
 ```
-[proxy] 监听     http://127.0.0.1:8787   (v4 / sqlite)
-[proxy] 面板     http://127.0.0.1:8787/
+[proxy] 监听     http://127.0.0.1:45104   (v4 / sqlite)
+[proxy] 面板     http://127.0.0.1:45104/
 [proxy] 数据库   ./metrics.db
 [proxy] 缓存诊断 已开启 -> cache.log
 ```
 
 ### 4. 把客户端指过来
 
-向 `http://127.0.0.1:8787/v1/chat/completions` 发送 OpenAI 格式的请求。
+向 `http://127.0.0.1:45104/v1/chat/completions` 发送 OpenAI 格式的请求。
 
 ```bash
-curl http://127.0.0.1:8787/v1/chat/completions \
+curl http://127.0.0.1:45104/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer oc_sk_your_key" \
   -d '{"model":"deepseek-v4.1-flash",
@@ -107,18 +107,32 @@ python scripts/autostart.py uninstall   # 移除
 |---|---|---|
 | Linux | systemd 用户级 unit（`systemctl --user`） | 登录时启动；想开机即启（不登录）加 `loginctl enable-linger` |
 | macOS | launchd LaunchAgent（`launchctl bootstrap`） | 登录时启动，异常退出自动重启 |
-| Windows | 放入「启动」文件夹 | 登录时以当前用户运行，**无需管理员** |
+| Windows | 「启动」文件夹里的 `.vbs` 启动器 | 登录时以后台隐藏方式运行，**无需管理员** |
+
+端口和监听地址都能配，会写进服务定义：
+
+```bash
+python scripts/autostart.py install --port 45104 --host 127.0.0.1
+```
+
+不传时依次读 `.env` 的 `PORT` / `HOST`，再退回默认值 ——
+避免"手动跑在 A 端口、服务却起在 B 端口"这种莫名其妙的问题。
 
 几个值得知道的细节：
 
 - 它记录的是**当前 Python 解释器的绝对路径** —— 想用哪个解释器跑服务，
-  就用哪个解释器执行这条命令。虚拟环境也支持。
+  就用哪个解释器执行这条命令。虚拟环境也支持。Windows 上如果存在
+  `pythonw.exe` 会优先用它，这样连控制台都不会创建。
 - **密钥不会写进服务定义。** 服务只是带着你的参数启动 `proxy.py`，
   而 `proxy.py` 在运行时自己读 `.env`。systemd unit 和 launchd plist
   在同用户下是其它进程可读的，把 key 写进去等于泄露。
 - Windows 上 `schtasks /Create /SC ONLOGON` 需要管理员权限，所以这里改用
-  「启动」文件夹。登录时会弹出一个控制台窗口，保持它开着即可；
-  想完全隐藏可以用 `.vbs` 包一层。
+  「启动」文件夹。放的是 **`.vbs` 启动器**，登录时完全隐藏窗口运行 ——
+  不是 `.cmd`：实测把 `.cmd` 放进「启动」文件夹会被杀毒软件删掉
+  （登录时执行的脚本，是安全软件的重点观察对象，这个判断不算冤枉）。
+  `.vbs` 在同样的环境里能存活，而且顺带解决了弹控制台窗口的问题。
+  安装时会顺手清掉旧版本留下的 `.cmd`/`.bat`，否则下次登录会启动两份、
+  抢同一个端口，其中一份带着 "address already in use" 直接死掉。
 - 如果监听地址不是回环、而 `.env` 里又没设 `PROXY_ACCESS_KEYS`，
   它会**拒绝安装** —— 那个组合等于把额度送给整个网段。
 
@@ -156,7 +170,7 @@ key 会被哈希成短的 caller 标识（**不存明文**），几个人共用�
 能看清谁用了多少：
 
 ```bash
-curl http://127.0.0.1:8787/api/callers?hours=24
+curl http://127.0.0.1:45104/api/callers?hours=24
 ```
 
 ```json
@@ -218,7 +232,7 @@ python3 proxy.py --access-key team-secret
 # 客户端：口令 + 自己的上游 key
 curl -H "Authorization: Bearer team-secret" \
      -H "X-Upstream-Key: oc_sk_client_own" \
-     http://127.0.0.1:8787/v1/chat/completions
+     http://127.0.0.1:45104/v1/chat/completions
 ```
 
 哪些入口受保护：
@@ -231,13 +245,57 @@ curl -H "Authorization: Bearer team-secret" \
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
 | `/health` | 否 —— 反代和监控的存活探针 |
 
-首次打开面板时用 `http://127.0.0.1:8787/?key=my-secret-token`，
+首次打开面板时用 `http://127.0.0.1:45104/?key=my-secret-token`，
 它会把口令存进 `localStorage` 并把它从地址栏清掉。
 
 `--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env`
 可以给需要鉴权的部署带口令，同时你本地不开。
 
 默认是关闭的，升级不改变既有行为。
+
+### 端口与监听地址
+
+两者都可以配置，命令行 > 环境变量 > 默认值：
+
+```bash
+python3 proxy.py --port 45104 --host 127.0.0.1     # 命令行
+PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也行）
+```
+
+| `--host` | 谁能访问 | 说明 |
+|---|---|---|
+| `127.0.0.1`（默认） | 只有本机 | 最安全。单机自用就用它 |
+| `0.0.0.0` | 所有网卡，局域网可访问 | 想让手机、另一台机器用就绑这个 |
+| `192.168.5.13` | 只那一块网卡 | 多网卡时精确指定 |
+
+默认端口是 **45104**，刻意选的冷门值。`8000`、`8080`、`8787`、`3000`
+是各种开发工具的常驻默认端口，撞上之后报的只是 "address already in use"，
+很难联想到是别的软件占着。45104 也避开了 49152+ 的临时端口段
+（那里由系统随机分配，更容易被抢）。
+端口被占用时换一个即可，不用改代码。
+
+绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
+
+```
+[proxy] 监听     http://192.168.5.13:45104   (v5 / sqlite)
+[proxy] 绑定     0.0.0.0:45104 (对外可访问)
+```
+
+如果不配鉴权就绑到 `0.0.0.0`，代理会明确警告 —— 因为任何能访问该端口的人
+都会花你的额度：
+
+```
+[proxy] !! 警告: 监听地址是 0.0.0.0, 且未启用下游访问鉴权
+[proxy] !! 任何能访问此端口的人都会用你的默认 key 花你的额度
+[proxy] !! 建议加 --access-key <口令> 或设置 PROXY_ACCESS_KEYS
+[proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
+```
+
+`scripts/autostart.py install --host 0.0.0.0` 比这更严格：`.env` 里没有
+`PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个"下次登录才暴露"的隐患。
+
+> 防火墙另说。Windows 首次监听新端口会弹"是否允许访问网络"，
+> 不点允许则只有本机能连 —— 这是系统层，和代理配置无关。
 
 ---
 
@@ -251,7 +309,7 @@ curl -H "Authorization: Bearer team-secret" \
 | 字段 | 值 |
 |---|---|
 | 提供商 | 自定义 / Custom |
-| 接口地址 | `http://127.0.0.1:8787/v1/chat/completions` |
+| 接口地址 | `http://127.0.0.1:45104/v1/chat/completions` |
 | API Key | 你的 `oc_sk_...` |
 | 模型名称 | 代理支持的任意 id，如 `deepseek-v4.1-flash` |
 | **自定义协议** | **必须开启** |
@@ -270,7 +328,7 @@ curl -H "Authorization: Bearer team-secret" \
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="unused")
+client = OpenAI(base_url="http://127.0.0.1:45104/v1", api_key="unused")
 
 r = client.chat.completions.create(
     model="deepseek-v4.1-flash",
@@ -283,7 +341,7 @@ print(r.choices[0].message.content)
 <details>
 <summary><b>其它 OpenAI 兼容工具</b></summary>
 
-把 base URL 设成 `http://127.0.0.1:8787/v1`，API Key 随便填。
+把 base URL 设成 `http://127.0.0.1:45104/v1`，API Key 随便填。
 Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 </details>
 
@@ -291,7 +349,7 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 
 ## 看板
 
-代理运行时打开 <http://127.0.0.1:8787/>。
+代理运行时打开 <http://127.0.0.1:45104/>。
 
 - 按模型统计 token 与费用，时间窗口可选
 - 逐请求明细：首字延迟、总耗时、吞吐、缓存命中率、状态码
@@ -449,8 +507,9 @@ Go 实耗合计 $0.012852
 ```
 python proxy.py [选项]
 
-  --port N              监听端口                  (默认 8787)
-  --host ADDR           绑定地址                  (默认 127.0.0.1)
+  --port N              监听端口                  (默认 45104, 环境变量 PORT)
+  --host ADDR           绑定地址                  (默认 127.0.0.1, 环境变量
+                                                  HOST; 0.0.0.0 = 局域网可访问)
   --db PATH             SQLite 路径               (默认 ./metrics.db)
   --log-file PATH       缓存诊断日志              (默认只输出到控制台)
   --session-mode MODE   prefix | first-user | off (默认 prefix)

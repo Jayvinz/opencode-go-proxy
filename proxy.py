@@ -52,6 +52,7 @@ import json
 import os
 import queue
 import re
+import socket
 import sqlite3
 import ssl
 import sys
@@ -128,6 +129,14 @@ UPSTREAM_MODELS = os.environ.get(
 UA = "workbuddy-local-bridge/4.1"
 
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.db")
+
+# 默认端口刻意避开常见范围。8787 / 8000 / 8080 / 3000 这些是各类开发
+# 工具的重灾区, 撞上之后报的是 "address already in use", 而用户很难想到
+# 是别的软件占着。45104 落在注册端口的冷门区间 (也避开 49152+ 的临时
+# 端口段, 那里是系统随机分配的, 更容易被抢), 实测可绑定。
+# 需要时用 --port / PORT 覆盖。
+DEFAULT_PORT = 45104
+DEFAULT_HOST = "127.0.0.1"
 
 
 # ================================================================ 日志
@@ -239,6 +248,35 @@ class RotatingLog:
             except Exception:
                 pass
             self._fh = None
+
+
+def _lan_ip():
+    """本机在局域网里的地址, 拿不到就返回空串。
+
+    做法不是查所有网卡再挑, 而是开一个 UDP socket "连" 一个外部地址:
+    UDP 的 connect 不发包, 只是让内核按路由表选好源地址, 所以既不会
+    产生流量, 也能正确选中真正在用的那块网卡 (虚拟网卡、VMware、
+    WSL 之类的不会被误选)。这是唯一不需要额外依赖、也不会因为
+    断网而卡住的取法。
+
+    取不到的场合 (全离线、只有回环) 就返回空, 由调用方决定退什么。
+    """
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.settimeout(0.2)
+        # 这个地址不会被真正访问, 仅用于让内核选源地址。
+        s.connect(("203.0.113.1", 80))     # TEST-NET-3, 保留给文档用
+        ip = s.getsockname()[0]
+        return "" if ip.startswith("127.") else ip
+    except Exception:
+        return ""
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
 
 
 
@@ -2688,8 +2726,14 @@ def _make_stdout_safe():
 def main():
     _make_stdout_safe()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8787")))
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int,
+                    default=int(_env_num("PORT", DEFAULT_PORT)),
+                    help=f"监听端口 (默认 {DEFAULT_PORT}, 也可用 PORT 环境变量)")
+    ap.add_argument("--host", default=os.environ.get("HOST", DEFAULT_HOST),
+                    help="监听地址: 127.0.0.1 只允许本机访问 (默认); "
+                         "0.0.0.0 或具体网卡 IP 允许局域网/外部访问 —— "
+                         "此时必须配置 PROXY_ACCESS_KEYS, 否则任何人都能"
+                         "用你的默认 key 花你的额度")
     ap.add_argument("--db", default=os.environ.get("METRICS_DB", DEFAULT_DB))
     ap.add_argument("--session-mode", choices=["prefix", "first-user", "off"],
                     default="prefix")
@@ -2755,6 +2799,8 @@ def main():
               "提供了则优先用下游的")
 
     loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    # 只要不是回环, 就可能有别的机器连进来 —— 包括 0.0.0.0 这种通配绑定。
+    exposed = not loopback
     if access_keys:
         print(f"[proxy] 下游访问鉴权: 已开启 ({len(access_keys)} 个口令)")
         if key:
@@ -2766,14 +2812,17 @@ def main():
     else:
         if args.require_key:
             print("[proxy] 下游访问鉴权: 未开启 (但要求下游自带上游 key)")
-        elif key and not loopback:
+        elif exposed and key:
             print("[proxy] !! 警告: 监听地址是 " + args.host +
                   ", 且未启用下游访问鉴权")
             print("[proxy] !! 任何能访问此端口的人都会用你的默认 key 花你的额度")
             print("[proxy] !! 建议加 --access-key <口令> "
                   "或设置 PROXY_ACCESS_KEYS")
+            print("[proxy] !! 只想本机用 -> 改回 --host 127.0.0.1")
         elif not key:
             print("[proxy] 下游访问鉴权: 未开启")
+        else:
+            print("[proxy] 下游访问鉴权: 未开启 (仅本机可访问)")
 
     store = Store(args.db)
     store.mark_stale()
@@ -2814,17 +2863,30 @@ def main():
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
 
     base = f"http://{args.host}:{args.port}"
+    # 绑定 0.0.0.0 时, 打印 "http://0.0.0.0:45104" 对用户毫无用处 ——
+    # 别人要用的是这台机器的实际 IP, 而用户通常不知道去哪儿看。
+    # 这里直接探一个出站路由拿本机地址, 拿不到就退回 host 字面值。
+    display = args.host
+    if args.host in ("0.0.0.0", "::", ""):
+        display = _lan_ip() or "127.0.0.1"
+    shown = f"http://{display}:{args.port}"
     if Handler.log_file is not None:
         log_desc = (f"{args.log_file} "
                     f"({args.log_max_mb:g}MB x {args.log_backups + 1})")
     else:
         log_desc = "(仅控制台)"
     banner = [
-        f"[proxy] 监听     {base}   (v5 / sqlite)",
-        f"[proxy] 面板     {base}/",
+        f"[proxy] 监听     {shown}   (v5 / sqlite)",
+    ]
+    if not loopback:
+        # 让用户一眼看到"这台机器之外也能连", 以及自己到底绑到了谁身上。
+        banner.append(f"[proxy] 绑定     {args.host}:{args.port} "
+                      f"(对外可访问)")
+    banner += [
+        f"[proxy] 面板     {shown}/",
         f"[proxy] 数据库   {args.db}",
         f"[proxy] 会话     mode={args.session_mode} max={args.max_sessions}",
-        f"[proxy] 模型地址 {base}/v1/chat/completions",
+        f"[proxy] 模型地址 {shown}/v1/chat/completions",
         f"[proxy] 日志     {args.log_mode} -> {log_desc}",
         f"[proxy] 缓存诊断 已开启"
         + ("  (debug: 含逐阶段耗时)" if args.log_mode == "debug" else ""),

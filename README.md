@@ -9,9 +9,9 @@ cache hit rate per conversation**.
 Zero dependencies. One file. Python 3.8+.
 
 ```
-Your client ──▶ http://127.0.0.1:8787/v1/chat/completions ──▶ opencode.ai
+Your client ──▶ http://127.0.0.1:45104/v1/chat/completions ──▶ opencode.ai
                         │
-                        ├─ dashboard  http://127.0.0.1:8787/
+                        ├─ dashboard  http://127.0.0.1:45104/
                         └─ metrics    metrics.db (SQLite, survives restarts)
 ```
 
@@ -67,24 +67,24 @@ scripts\start.bat
 Or run the script directly, on any OS:
 
 ```bash
-python3 proxy.py --port 8787 --log-file cache.log
+python3 proxy.py --port 45104 --log-file cache.log
 ```
 
 You should see:
 
 ```
-[proxy] listening  http://127.0.0.1:8787   (v4 / sqlite)
-[proxy] dashboard  http://127.0.0.1:8787/
+[proxy] listening  http://127.0.0.1:45104   (v4 / sqlite)
+[proxy] dashboard  http://127.0.0.1:45104/
 [proxy] database   ./metrics.db
 [proxy] cache diag on -> cache.log
 ```
 
 ### 4. Point your client at it
 
-Send OpenAI-format requests to `http://127.0.0.1:8787/v1/chat/completions`.
+Send OpenAI-format requests to `http://127.0.0.1:45104/v1/chat/completions`.
 
 ```bash
-curl http://127.0.0.1:8787/v1/chat/completions \
+curl http://127.0.0.1:45104/v1/chat/completions \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer oc_sk_your_key" \
   -d '{"model":"deepseek-v4.1-flash",
@@ -111,19 +111,35 @@ python scripts/autostart.py uninstall   # remove
 |---|---|---|
 | Linux | systemd user unit (`systemctl --user`) | starts at login; add `loginctl enable-linger` to start before login |
 | macOS | launchd LaunchAgent (`launchctl bootstrap`) | starts at login, restarted on failure |
-| Windows | file in the Startup folder | runs at logon as you; **no Administrator needed** |
+| Windows | `.vbs` launcher in the Startup folder | runs hidden at logon as you; **no Administrator needed** |
+
+Port and bind address are configurable and get frozen into the service:
+
+```bash
+python scripts/autostart.py install --port 45104 --host 127.0.0.1
+```
+
+Without flags it reads `PORT` / `HOST` from `.env`, then falls back to the
+defaults — so a manual run and the service cannot end up on different ports.
 
 Details worth knowing:
 
 - It records the **current interpreter path** — so run it with the same Python
-  you want the service to use. A virtualenv is fine.
+  you want the service to use. A virtualenv is fine. On Windows it prefers
+  `pythonw.exe` when present, which allocates no console at all.
 - Secrets are **not** copied into the service definition. The unit runs
   `proxy.py` with your flags, and `proxy.py` reads `.env` at run time. systemd
   units and launchd plists are readable by other processes as your user, so
   putting an API key in them would be a leak.
 - On Windows, `schtasks /Create /SC ONLOGON` requires Administrator, so this
-  uses the Startup folder instead. A console window appears at logon; keep it
-  open, or wrap it in a `.vbs` launcher to hide it.
+  uses the Startup folder instead. What it drops there is a **`.vbs` launcher**,
+  not a `.cmd`: on a real machine with security software the `.cmd` was deleted
+  from the Startup folder twice, while `.vbs` survived. A logon-time script is a
+  fair thing for AV to be suspicious of, so the fix is to use a format it
+  accepts rather than to argue. Hiding the window comes for free.
+  Install also removes any leftover `.cmd`/`.bat`, because two launchers would
+  fight over the same port at the next logon and one would die with
+  "address already in use".
 - It refuses to install a service bound to a non-loopback address unless
   `PROXY_ACCESS_KEYS` is set in `.env` — that configuration hands your credit
   to everyone on the network.
@@ -163,7 +179,7 @@ Keys are hashed (never stored in plaintext) into a short caller id, so when
 several people share one proxy you can see who used what:
 
 ```bash
-curl http://127.0.0.1:8787/api/callers?hours=24
+curl http://127.0.0.1:45104/api/callers?hours=24
 ```
 
 ```json
@@ -230,7 +246,7 @@ python3 proxy.py --access-key team-secret
 # client: password + its own upstream key
 curl -H "Authorization: Bearer team-secret" \
      -H "X-Upstream-Key: oc_sk_client_own" \
-     http://127.0.0.1:8787/v1/chat/completions
+     http://127.0.0.1:45104/v1/chat/completions
 ```
 
 Which surfaces are protected:
@@ -243,7 +259,7 @@ Which surfaces are protected:
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
 | `/health` | no — liveness probe for reverse proxies and monitors |
 
-Open the dashboard once as `http://127.0.0.1:8787/?key=my-secret-token`; it
+Open the dashboard once as `http://127.0.0.1:45104/?key=my-secret-token`; it
 stores the token in `localStorage` and strips it from the address bar.
 
 `--public` forces the gate off, overriding `PROXY_ACCESS_KEYS`. It exists so a
@@ -251,6 +267,55 @@ shared `.env` can carry a token for the deployment that needs it while you keep
 running locally without one.
 
 Default is off, so upgrading changes nothing.
+
+### Port and bind address
+
+Both are configurable. Precedence is command line > environment > default:
+
+```bash
+python3 proxy.py --port 45104 --host 127.0.0.1     # flags
+PORT=45104 HOST=127.0.0.1 python3 proxy.py         # environment (or .env)
+```
+
+| `--host` | Who can reach it | When to use |
+|---|---|---|
+| `127.0.0.1` (default) | this machine only | safest; single-machine use |
+| `0.0.0.0` | every interface, LAN included | sharing with a phone or another box |
+| `192.168.5.13` | that one NIC | pinning a specific adapter |
+
+The default port is **45104**, chosen to be obscure on purpose. `8000`, `8080`,
+`8787` and `3000` are permanent default-port tenants on most developer
+machines, and colliding with one produces nothing but "address already in
+use" — with no hint that some unrelated tool is holding it. 45104 also avoids
+the 49152+ ephemeral range, which the OS hands out at random and is therefore
+more likely to be taken. If it is occupied, pass a different `--port`; no code
+change needed.
+
+When bound to a non-loopback address the banner prints the actual LAN address,
+so you can copy it straight into a client:
+
+```
+[proxy] 监听     http://192.168.5.13:45104   (v5 / sqlite)
+[proxy] 绑定     0.0.0.0:45104 (对外可访问)
+```
+
+Binding to `0.0.0.0` without access gating produces an explicit warning,
+because anyone who can reach the port spends your credit:
+
+```
+[proxy] !! 警告: 监听地址是 0.0.0.0, 且未启用下游访问鉴权
+[proxy] !! 任何能访问此端口的人都会用你的默认 key 花你的额度
+[proxy] !! 建议加 --access-key <口令> 或设置 PROXY_ACCESS_KEYS
+[proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
+```
+
+`scripts/autostart.py install --host 0.0.0.0` goes further and **refuses to
+install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
+service that only becomes exposed at the next logon.
+
+> The firewall is a separate layer. On Windows the first listen on a new port
+> raises an "allow network access" prompt; declining it leaves the port
+> loopback-only. That is the OS, not this proxy.
 
 ---
 
@@ -264,7 +329,7 @@ Settings → Models → add a custom model:
 | Field | Value |
 |---|---|
 | Provider | Custom |
-| URL | `http://127.0.0.1:8787/v1/chat/completions` |
+| URL | `http://127.0.0.1:45104/v1/chat/completions` |
 | API Key | your `oc_sk_...` key |
 | Model | any id supported by the proxy, e.g. `deepseek-v4.1-flash` |
 | **Custom protocol** | **must be ON** |
@@ -283,7 +348,7 @@ verbatim instead of rewriting it to the standard `/chat/completions` path.
 ```python
 from openai import OpenAI
 
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="unused")
+client = OpenAI(base_url="http://127.0.0.1:45104/v1", api_key="unused")
 
 r = client.chat.completions.create(
     model="deepseek-v4.1-flash",
@@ -296,7 +361,7 @@ print(r.choices[0].message.content)
 <details>
 <summary><b>Any OpenAI-compatible tool</b></summary>
 
-Set the base URL to `http://127.0.0.1:8787/v1` and use any placeholder API key.
+Set the base URL to `http://127.0.0.1:45104/v1` and use any placeholder API key.
 Works with Cline, Continue, LiteLLM, OpenAI SDKs, and most editors.
 </details>
 
@@ -304,7 +369,7 @@ Works with Cline, Continue, LiteLLM, OpenAI SDKs, and most editors.
 
 ## The dashboard
 
-Open <http://127.0.0.1:8787/> while the proxy runs.
+Open <http://127.0.0.1:45104/> while the proxy runs.
 
 - Token and cost totals per model, over a selectable window
 - Per-request table: TTFT, duration, throughput, cache hit rate, status
@@ -475,8 +540,9 @@ without cache would be $0.066786  saved $0.053934 (81%)
 ```
 python proxy.py [options]
 
-  --port N              listen port                    (default 8787)
-  --host ADDR           bind address                   (default 127.0.0.1)
+  --port N              listen port                    (default 45104, env PORT)
+  --host ADDR           bind address                   (default 127.0.0.1,
+                                                         env HOST; 0.0.0.0 = LAN)
   --db PATH             SQLite path                    (default ./metrics.db)
   --log-file PATH       cache diagnosis log            (default: console only)
   --session-mode MODE   prefix | first-user | off      (default prefix)

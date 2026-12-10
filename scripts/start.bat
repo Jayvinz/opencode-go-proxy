@@ -42,7 +42,10 @@ if not "%OPENCODE_API_KEY%"=="" if "%PROXY_ACCESS_KEYS%"=="" (
     echo.
 )
 
-if "%PORT%"=="" set PORT=8787
+REM 45104 是冷门端口, 见 .env.example 里的说明
+if "%PORT%"=="" set PORT=45104
+REM 默认只绑本机; 改成 0.0.0.0 前请先配 PROXY_ACCESS_KEYS
+if "%HOST%"=="" set HOST=127.0.0.1
 if "%PROXY_LOG%"=="" set PROXY_LOG=cache.log
 
 where python >nul 2>nul
@@ -55,12 +58,12 @@ if errorlevel 1 (
 
 echo.
 echo 正在启动 opencode-go-proxy ...
-echo   面板:  http://127.0.0.1:%PORT%/
-echo   接口:  http://127.0.0.1:%PORT%/v1/chat/completions
+echo   面板:  http://%HOST%:%PORT%/
+echo   接口:  http://%HOST%:%PORT%/v1/chat/completions
 echo   本窗口需保持开启; 关闭窗口即停止服务。
 echo.
 
-python proxy.py --port %PORT% --log-file "%PROXY_LOG%" %*
+python proxy.py --port %PORT% --host %HOST% --log-file "%PROXY_LOG%" %*
 
 echo.
 echo [proxy] 已退出, 按任意键关闭

@@ -54,7 +54,10 @@ if [ -n "${OPENCODE_API_KEY:-}" ] && [ -z "${PROXY_ACCESS_KEYS:-}" ]; then
     echo "[info]   仅本机使用没问题; 若要对外开放, 建议设置 PROXY_ACCESS_KEYS"
 fi
 
+# 45104 是刻意选的冷门端口 (8000/8080/8787 之类常被别的工具占着)。
+# HOST 默认只绑本机; 改成 0.0.0.0 前请先配 PROXY_ACCESS_KEYS。
 exec "$PY" proxy.py \
-    --port "${PORT:-8787}" \
+    --port "${PORT:-45104}" \
+    --host "${HOST:-127.0.0.1}" \
     --log-file "${PROXY_LOG:-cache.log}" \
     "$@"

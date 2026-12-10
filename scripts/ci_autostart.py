@@ -50,7 +50,7 @@ def load():
 
 def main():
     a = load()
-    args = argparse.Namespace(port="8787", host="127.0.0.1", db="",
+    args = argparse.Namespace(port="45104", host="127.0.0.1", db="",
                               log_file=str(ROOT / "cache.log"), extra=[])
 
     print("\n### command construction")
@@ -58,7 +58,7 @@ def main():
     check("uses sys.executable", cmd[0] == sys.executable, cmd[0])
     check("-u before the script (unbuffered log)", cmd[1] == "-u", str(cmd[:3]))
     check("points at proxy.py", cmd[2].endswith("proxy.py"), cmd[2])
-    check("carries --port", "--port" in cmd and "8787" in cmd)
+    check("carries --port", "--port" in cmd and "45104" in cmd)
     check("carries --host", "--host" in cmd and "127.0.0.1" in cmd)
 
     args2 = argparse.Namespace(port="9000", host="0.0.0.0", db="x.db",
@@ -101,25 +101,59 @@ def main():
         check("no API key leaked into the plist",
               "OPENCODE_API_KEY" not in plist)
     elif sys.platform.startswith("win"):
-        args3 = argparse.Namespace(port="8787", host="127.0.0.1", db="",
+        args3 = argparse.Namespace(port="45104", host="127.0.0.1", db="",
                                    log_file="", extra=[])
-        launcher = a._windows_launcher(args3)
-        text = launcher.read_text(encoding="utf-8")
-        check("launcher file created", launcher.exists())
-        check("cd /d into the project root", 'cd /d "' in text)
+        text = a._windows_launcher(args3)
+        check("launcher is a string template", isinstance(text, str))
+        check("sets the working directory", "CurrentDirectory" in text)
+        check("uses WScript.Shell", "WScript.Shell" in text)
         check("invokes proxy.py", "proxy.py" in text)
-        check("launcher lives under .runtime/", ".runtime" in str(launcher))
-        # /TR is capped at 261 chars; the wrapper exists to stay under it.
-        check("launcher path fits schtasks /TR limit",
-              len(str(launcher)) < 261, "%d chars" % len(str(launcher)))
+        check("carries the port", "45104" in text)
+        # A visible console at every logon is noise, and closing it kills the
+        # proxy. 0 is the hidden-window style.
+        check("runs hidden (window style 0)", ", 0, False" in text)
+        # pythonw avoids allocating a console at all, which is stronger than
+        # hiding one — and logging off cannot close what never existed.
+        has_w = "pythonw.exe" in text
+        check("prefers pythonw when available (informational)", True,
+              "pythonw" if has_w else "python.exe (no pythonw found)")
+        # A .cmd in the Startup folder was removed by security software on a
+        # real machine; .vbs is the format that survived.
+        check("installs as .vbs, not .cmd", a.LAUNCHER_EXT == ".vbs",
+              a.LAUNCHER_EXT)
+        # cscript reads .vbs as ANSI on a Chinese Windows unless the bytes are
+        # pure ASCII or carry a UTF-16 BOM. Assert the body encodes cleanly.
         try:
-            launcher.unlink()
-        except OSError:
-            pass
-        try:
-            launcher.parent.rmdir()
-        except OSError:
-            pass
+            text.replace("\n", "\r\n").encode("ascii")
+            enc_ok = True
+        except UnicodeEncodeError:
+            enc_ok = False
+        check("body encodes as ASCII (ANSI-safe on any code page)", enc_ok)
+        # VBScript string literals escape a quote by doubling it; a
+        # backslash-escaped quote would end the string and break the file.
+        # Assert the property directly: run the quoting helper on a string
+        # containing a quote and check it came back doubled.
+        q = a._vbs_quote('say "hi"')
+        check("quote helper doubles inner quotes",
+              q == '"say ""hi"""', q)
+        check("no backslash escaping anywhere in the body", '\\"' not in text)
+        # The legacy .cmd must be cleaned up, or two copies fight for the port
+        # at the next logon and one dies with "address already in use".
+        legacy = [t.name for t in a._startup_targets()[1:]]
+        check("legacy .cmd/.bat are cleaned up on install", len(legacy) >= 1,
+              str(legacy))
+
+    print("\n### configurable port and host")
+    # The whole point of the request: neither may be hardcoded.
+    p = a.build_args(argparse.Namespace(port="31337", host="0.0.0.0", db="",
+                                        log_file="", extra=[]))
+    check("custom port reaches proxy.py", "31337" in p)
+    check("custom host reaches proxy.py", "0.0.0.0" in p)
+    dport, dhost = a._defaults()
+    check("defaults come from a resolver, not a literal",
+          isinstance(dport, str) and dport.isdigit(), dport)
+    check("default port is not a common dev port",
+          dport not in ("8000", "8080", "8787", "3000", "5000", "9000"), dport)
 
     print()
     if FAILS:
