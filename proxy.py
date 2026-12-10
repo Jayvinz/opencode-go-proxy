@@ -86,7 +86,15 @@ def _load_dotenv(path=None):
         # 开头          注释
         值里的 # 不当作注释: 口令里出现 # 是常见的, 截断它会造成
         一个"看起来设对了但永远对不上"的鉴权故障。
+
+    PROXY_NO_DOTENV=1 时不读, 直接返回空:
+        CI 脚本会以项目根目录为 cwd 启动 proxy.py 来测鉴权和日志, 而部署
+        机器上同目录就躺着生产 .env。那份 .env 里的 PROXY_ACCESS_KEYS
+        会让本该"不带 key 也应放行"的用例全部 401 —— 代码是对的, 测出来
+        却是红的。测试必须能和部署配置隔离, 这个开关就是那个边界。
     """
+    if os.environ.get("PROXY_NO_DOTENV"):
+        return {}
     env_path = path or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), ".env")
     if not os.path.isfile(env_path):

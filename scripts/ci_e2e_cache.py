@@ -74,6 +74,9 @@ def main():
     env["OPENCODE_UPSTREAM"] = "http://127.0.0.1:%d/v1/chat/completions" % MOCK_PORT
     env["OPENCODE_UPSTREAM_MODELS"] = "http://127.0.0.1:%d/v1/models" % MOCK_PORT
     env["PYTHONUNBUFFERED"] = "1"
+    # 不读部署目录的 .env。这台机器一旦正式部署过, 同目录的 .env 里就有
+    # 生产口令, 每个用例都会 401 —— 被打回的是测试环境, 不是被测代码。
+    env["PROXY_NO_DOTENV"] = "1"
 
     log_path = ROOT / "ci.log"
     db_path = ROOT / "ci.db"

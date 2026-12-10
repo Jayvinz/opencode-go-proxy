@@ -140,6 +140,9 @@ def _child_env():
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("PYTHONLEGACYWINDOWSSTDIO", None)
+    # 不读部署目录的 .env: 里面的 HOST/PORT 会盖掉用例显式传的端口,
+    # 于是"端口被占"测到的是 .env 里那个端口, 结论就不成立了。
+    env["PROXY_NO_DOTENV"] = "1"
     return env
 
 

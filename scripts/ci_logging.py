@@ -178,6 +178,8 @@ def _run_mode(mode, body_msgs, workdir):
         "PYTHONUNBUFFERED": "1",
     })
     env.pop("PROXY_ACCESS_KEYS", None)
+    # 不读部署目录的 .env, 否则生产口令会让驱动流量的请求 401。
+    env["PROXY_NO_DOTENV"] = "1"
     log_path = workdir / ("%s.log" % mode)
     db_path = workdir / ("%s.db" % mode)
     for p in (log_path, db_path):

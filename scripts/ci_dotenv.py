@@ -105,6 +105,18 @@ def main():
               os.environ.get("CI_DOT_BASIC"))
         check("line without '=' skipped", None, loaded.get("no_equals_sign_here"))
 
+        print("\n### opt-out")
+        # The CI scripts that start proxy.py inside the deploy directory must
+        # be able to say "do not read that .env". Without this they inherit
+        # the production access key and every request comes back 401 — the
+        # suite goes red on a machine whose code is fine.
+        os.environ["PROXY_NO_DOTENV"] = "1"
+        try:
+            blocked = px._load_dotenv(str(env_file))
+        finally:
+            os.environ.pop("PROXY_NO_DOTENV", None)
+        check("PROXY_NO_DOTENV disables loading", {}, blocked)
+
         print("\n### precedence")
         # The explicit environment is the user's live intent; .env is only a
         # default. If this inverted, overriding a port would require editing

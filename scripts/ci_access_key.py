@@ -101,6 +101,9 @@ def scenario(name, env_extra, args, fn):
         "PYTHONUNBUFFERED": "1",
     })
     env.pop("PROXY_ACCESS_KEYS", None)
+    # 不读部署目录的 .env。测试要验证的正是"没有 key 时应放行/拦下",
+    # 而部署机 .env 里的 PROXY_ACCESS_KEYS 会先设上鉴权, 让用例全线 401。
+    env["PROXY_NO_DOTENV"] = "1"
     env.update(env_extra)
     db = ROOT / ("ci_access_%s.db" % time.time_ns())
     proc = subprocess.Popen(
