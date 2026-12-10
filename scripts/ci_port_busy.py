@@ -35,6 +35,27 @@ checks = 0
 fails = []
 
 
+def _safe_stdout():
+    """把控制台编码设为"解不出的字符不崩"。
+
+    为什么必须有: Windows 的默认控制台是 GBK/cp936, 而本脚本的进度标签
+    和被测程序输出都是中文。CI 上就撞过一次 —— 打印中文标签时抛
+    UnicodeEncodeError: 'charmap' codec can't encode, 整个测试以
+    traceback 结束, 看起来像"端口检测坏了", 实际只是输出编码。
+    errors="replace" 让打不出的字符变成 '?', 测试结论仍然可信。
+    """
+    for attr in ("stdout", "stderr"):
+        s = getattr(sys, attr, None)
+        if s is not None:
+            try:
+                s.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+_safe_stdout()
+
+
 def ok(label, cond, detail=""):
     global checks
     checks += 1
@@ -107,12 +128,28 @@ def start_occupier(port):
     return p
 
 
+def _child_env():
+    """给子进程的环境: 强制 UTF-8 输出。
+
+    为什么不能沿用父进程的编码:
+        Windows 中文控制台默认 cp936, 子进程会按 GBK 输出。而这里是
+        `capture_output` 拿到的 bytes, 父进程一律按 UTF-8 解码 —— 于是
+        中文全变成替换符, 断言 "输出里有 '启动失败'" 就假失败。
+        显式约定 UTF-8 之后, 父子的解码方式一致, 与平台控制台编码无关。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.pop("PYTHONLEGACYWINDOWSSTDIO", None)
+    return env
+
+
 def run_proxy(port, logfile):
     """在给定端口上启动代理, 返回 (退出码, stdout+stderr)。"""
     cmd = [sys.executable, str(PROXY), "--port", str(port),
            "--host", "127.0.0.1", "--no-sync", "--log-file", logfile]
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=60)
+        p = subprocess.run(cmd, capture_output=True, timeout=60,
+                           env=_child_env())
         out = (p.stdout or b"").decode("utf-8", "replace") + \
               (p.stderr or b"").decode("utf-8", "replace")
         return p.returncode, out
@@ -140,6 +177,12 @@ def test_busy_port():
         ok("给出进程名", "进程" in out)
         ok("给出可执行文件路径", "路径" in out)
         ok("给出启动时间", "启动于" in out)
+        # 这三项来自同一次 CIM 查询, 应该同进同退。分开断言是为了让失败
+        # 信息能指出缺的是哪一项 —— 实测过一次 PowerShell 超时导致后两项
+        # 静默消失, 而那时只报"路径"一项缺失, 看不出是同一个根因。
+        ok("身份信息完整 (路径与启动时间同时存在)",
+           ("路径" in out) == ("启动于" in out),
+           "(path=%s started=%s)" % ("路径" in out, "启动于" in out))
         ok("给出可直接执行的结束命令",
            ("taskkill /PID" in out) or ("kill -9" in out))
 
@@ -181,7 +224,7 @@ def test_free_port():
     # 等 /health 通了就说明绑定成功, 立刻杀掉。
     import urllib.request
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT)
+                         stderr=subprocess.STDOUT, env=_child_env())
     alive = False
     try:
         deadline = time.time() + 25

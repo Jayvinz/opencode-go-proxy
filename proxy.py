@@ -338,8 +338,12 @@ def _owner_details(pid: int) -> dict:
         return info
 
     def _run(argv):
+        # 超时给 12 秒: 冷启动的 PowerShell 加载 CIM 模块本身就要 1-3 秒,
+        # 而 CI 上并发跑着别的作业时会更慢。实测 5 秒会偶发超时, 表现为
+        # "路径"和"启动于"两行莫名消失 —— 看起来像查询逻辑坏了, 其实只是
+        # 等不及。反正这条路径只在启动失败时走一次, 慢一点无所谓。
         try:
-            r = subprocess.run(argv, capture_output=True, timeout=5)
+            r = subprocess.run(argv, capture_output=True, timeout=12)
             return r.stdout.decode("utf-8", "replace")
         except Exception:
             return ""
