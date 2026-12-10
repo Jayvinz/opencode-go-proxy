@@ -40,6 +40,8 @@ jobs:
         run: python scripts/ci_autostart.py
       - name: .env loading
         run: python scripts/ci_dotenv.py
+      - name: Port conflict is reported, not silent
+        run: python scripts/ci_port_busy.py
 
   package:
     name: package

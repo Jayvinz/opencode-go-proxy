@@ -55,6 +55,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -279,8 +280,307 @@ def _lan_ip():
                 pass
 
 
+# ================================================================ 端口占用
 
-# ================================================================ 上游凭据
+class PortInUse(Exception):
+    """端口已被占用。带上占用者信息, 好让报错能直接告诉用户怎么办。"""
+
+    def __init__(self, host: str, port: int, detail: str = ""):
+        self.host = host
+        self.port = port
+        self.detail = detail
+        super().__init__(f"{host}:{port} is already in use")
+
+
+# 这个端口上如果跑的是本程序, /health 会回这个形状。用来区分"自己人的
+# 另一个实例"和"完全不相干的其他软件" —— 处理方式完全不同。
+def _probe_self(host: str, port: int) -> dict:
+    """问一下端口上那个服务是不是本程序的另一个实例。
+
+    返回 {} 表示不是 / 问不到。只看两个字段是否齐备, 不校验版本 ——
+    旧版本没有 version 字段时也该被认出来, 否则用户拿到的提示会退化成
+    "某个陌生 PID", 而实际只要双击一下自己就能解决。
+    """
+    probe = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = "http://%s:%d/health" % (probe, port)
+    try:
+        with urllib.request.urlopen(url, timeout=0.8) as r:
+            if r.status != 200:
+                return {}
+            body = r.read(4096)
+        data = json.loads(body.decode("utf-8", "replace"))
+        if isinstance(data, dict) and data.get("ok") is True and "pool" in data:
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def _owner_details(pid: int) -> dict:
+    """补齐一个 PID 的身份信息: 进程名、exe 路径、启动时间、命令行。
+
+    为什么不用 `subprocess.run(..., text=True)`:
+        中文 Windows 的 `schtasks` / `wmic` 输出是 GBK, text 模式会在
+        读取线程里抛 UnicodeDecodeError, 整个 run 直接失败 —— 而我们要的
+        只是一段能读的文本。所以统一 capture_output 拿 bytes, 再手动
+        decode(errors="replace")。
+
+    为什么多条来源都试:
+        没有一条在所有 Windows 版本上都靠得住。wmic 在新版被移除,
+        PowerShell 启动要几百毫秒且可能被策略拦截, tasklist 又只有名字。
+        按"信息量优先、失败即降级"的顺序试, 每条都是可选的。
+
+    拿不到就留空, 绝不编造 —— 报错里写错 PID 比不写更害人。
+    """
+    info = {"pid": pid, "name": "", "exe": "", "started": "", "cmd": "",
+            "cwd": ""}
+    if pid <= 0:
+        return info
+
+    def _run(argv):
+        try:
+            r = subprocess.run(argv, capture_output=True, timeout=5)
+            return r.stdout.decode("utf-8", "replace")
+        except Exception:
+            return ""
+
+    if os.name == "nt":
+        # --- 进程名 + 内存 + 会话: tasklist 每个 Windows 都有 ---
+        text = _run(["tasklist", "/FI", "PID eq %d" % pid, "/FO", "CSV", "/NH"])
+        for row in csv.reader(io.StringIO(text)):
+            if len(row) >= 2 and row[1].strip() == str(pid):
+                info["name"] = row[0].strip()
+                break
+
+        # --- exe 路径 + 命令行 + 启动时间: CIM 是最全的 ---
+        # ConvertTo-Json 保证字段边界可靠; -NoProfile 避免加载用户配置变慢。
+        script = (
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%d' "
+            "-ErrorAction SilentlyContinue;"
+            "if ($p) { $o = @{exe=$p.ExecutablePath; cmd=$p.CommandLine;"
+            " started=$p.CreationDate; name=$p.Name};"
+            "$o | ConvertTo-Json -Compress }" % pid)
+        text = _run(["powershell", "-NoProfile", "-NonInteractive",
+                     "-Command", script]).strip()
+        if text.startswith("{"):
+            try:
+                d = json.loads(text)
+                info["exe"] = (d.get("exe") or "").strip()
+                info["cmd"] = (d.get("cmd") or "").strip()
+                if not info["name"]:
+                    info["name"] = (d.get("name") or "").strip()
+                started = (d.get("started") or "").strip()
+                # CIM 给的是 /Date(1700000000000)/ 或 ISO, 两种都归一成
+                # "YYYY-MM-DD HH:MM:SS", 否则用户看不出"挂了多久"。
+                info["started"] = _fmt_cim_time(started)
+            except Exception:
+                pass
+
+        # --- 退路: wmic (老系统上比 CIM 快, 新版可能已移除) ---
+        if not info["exe"] or not info["started"]:
+            text = _run(["wmic", "process", "where", "ProcessId=%d" % pid,
+                         "get", "ExecutablePath,CreationDate,CommandLine",
+                         "/format:csv"])
+            for row in csv.reader(io.StringIO(text)):
+                # CSV 形如 Node,CreationDate,ExecutablePath,CommandLine
+                cells = [c.strip() for c in row]
+                if len(cells) >= 4 and cells[1] and cells[1][:4].isdigit():
+                    if not info["started"]:
+                        info["started"] = _fmt_cim_time(cells[1])
+                    if not info["exe"] and cells[2]:
+                        info["exe"] = cells[2]
+                    if not info["cmd"] and cells[3]:
+                        info["cmd"] = cells[3]
+                    break
+    else:
+        # --- POSIX: ps 一次拿全 comm / args / 启动时间 ---
+        # `lstart` 依赖 locale, 但我们不解析它, 只原样展示。
+        text = _run(["ps", "-o", "comm=,args=,lstart=", "-p", str(pid)])
+        line = text.strip()
+        if line:
+            info["name"] = line.split()[0]
+            info["cmd"] = line
+            # lstart 形如 "Wed Dec 10 21:25:11 2026", 取最后 5 段。
+            toks = line.rsplit(None, 5)
+            if len(toks) == 6:
+                info["started"] = toks[-5]
+            # 从 args 里回推 exe: 绝对路径的第一段就是它。
+            first = line.split()[1] if len(line.split()) > 1 else ""
+            if first.startswith("/"):
+                info["exe"] = first
+            else:
+                try:
+                    info["exe"] = os.readlink("/proc/%d/exe" % pid)
+                except OSError:
+                    pass
+    return info
+
+
+def _fmt_cim_time(raw: str) -> str:
+    """把 CIM/wmic 的时间戳归一成 'YYYY-MM-DD HH:MM:SS'。
+
+    wmic 给 `20261210212511.000000+480`, CIM 的 JSON 给
+    `/Date(1765322711000)/`。用户要看的是"什么时候启动的", 不是格式本身,
+    所以两种都认, 认不出就原样返回 (总比丢掉强)。
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return ""
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", raw)
+    if m:
+        return "%s-%s-%s %s:%s:%s" % m.groups()
+    if raw.startswith("/Date(") or raw.isdigit():
+        # 毫秒时间戳: 取前 10 位当秒
+        digits = re.sub(r"\D", "", raw)
+        if len(digits) >= 13:
+            digits = digits[:13]
+        if digits.isdigit() and len(digits) in (10, 13):
+            secs = int(digits[:10])
+            try:
+                return time.strftime("%Y-%m-%d %H:%M:%S",
+                                     time.localtime(secs))
+            except (ValueError, OSError):
+                return raw
+    return raw
+
+
+def port_is_free(host: str, port: int) -> str:
+    """端口能不能绑。能绑返回空串, 不能绑返回一句原因。
+
+    为什么要独占 bind 而不是先 reuse 再 bind:
+        Windows 上 SO_REUSEADDR 的语义和 Linux 不同 —— 在 Windows 它允许
+        **两个进程绑定同一个地址端口**, 后绑的那个照样成功。而
+        ThreadingHTTPServer 默认 allow_reuse_address=True, 于是两个实例
+        能同时"监听"同一端口, 连接被随机分给其中一个。实测过一次:
+        面板时好时坏, 一个实例跑的是旧代码, 排查了很久。
+        所以这里**不用** reuse, 用一个独占 socket 真的 bind 一下试试。
+
+    探测完立刻关闭, 不占用端口。真正的绑定在之后由 server 完成;
+    两者之间有一个极短的窗口期, 但对本工具的使用场景足够。
+    """
+    s = None
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name == "nt":
+            # 显式独占: 这样才能检测出"别人已经绑上了"。
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except (AttributeError, OSError):
+                pass
+        s.bind((host, port))
+        return ""        # 绑定成功 = 没人占
+    except OSError as e:
+        # 10048 = WSAEADDRINUSE / 98 = EADDRINUSE
+        if getattr(e, "errno", None) in (98, 48) or "in use" in str(e).lower():
+            return "in use"
+        return str(e)
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def _listener_pids(port: int) -> list:
+    """这个端口上处于 LISTENING 的 PID 列表。
+
+    Windows 不能只看 `netstat -ano` 里有没有 ':45104' —— 那会把
+    `127.0.0.1:45104->1.2.3.4:443` 这种**出站**连接也匹配进来, PID 就是
+    我们自己的。必须要求本地地址列真的等于这个端口, 且状态是 LISTENING。
+    """
+    pids = []
+    try:
+        if os.name == "nt":
+            r = subprocess.run(["netstat", "-ano", "-p", "TCP"],
+                               capture_output=True, timeout=8)
+            text = r.stdout.decode("utf-8", "replace")
+            for line in text.splitlines():
+                parts = line.split()
+                # Proto  Local  Foreign  State  PID
+                if len(parts) < 5 or parts[0].upper() not in ("TCP", "TCPV6"):
+                    continue
+                local, state, pid = parts[1], parts[3].upper(), parts[4]
+                if not local.rsplit(":", 1)[-1] == str(port):
+                    continue
+                if state != "LISTENING" or not pid.isdigit():
+                    continue
+                if pid not in pids:
+                    pids.append(pid)
+        else:
+            r = subprocess.run(
+                ["lsof", "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-t"],
+                capture_output=True, timeout=8)
+            for tok in r.stdout.decode("utf-8", "replace").split():
+                if tok.isdigit() and tok not in pids:
+                    pids.append(tok)
+    except Exception:
+        pass
+    return pids
+
+
+def _port_owner_report(host: str, port: int) -> list:
+    """把"谁占着端口"整理成几行可直接阅读、可直接动手的文本。
+
+    返回的每一行都带前缀, 由调用方决定是打到控制台还是写进日志。
+    信息层级是刻意安排的:
+        1. 结论行 —— 端口被谁占、是不是自己人
+        2. 身份   —— pid / 进程名 / exe 路径 / 启动时间
+        3. 命令   —— 直接可复制的处置命令
+    """
+    lines = []
+    me = _probe_self(host, port)
+    pids = _listener_pids(port)
+
+    if me:
+        # 最常见的情况: 上一次启动的实例还活着 (尤其是自启 + 手动双击
+        # 撞在一起)。这时的正确处置是"杀掉旧的", 而不是换端口 ——
+        # 换端口会让两个实例各写一个库, 面板数据看起来丢了一半。
+        lines.append("[proxy] 端口 %d 上已经有一个本程序的实例在运行" % port)
+        lines.append("[proxy]   数据库 %s" % (me.get("db") or "(未知)"))
+        lines.append("[proxy]   会话数 %s" % me.get("sessions", "?"))
+    elif pids:
+        lines.append("[proxy] 端口 %d 被其他程序占用" % port)
+    else:
+        lines.append("[proxy] 端口 %d 已被占用 (无法定位占用进程)" % port)
+        lines.append("[proxy]   可能是另一个用户的进程, 或权限不足无法查询")
+
+    for pid_s in pids:
+        pid = int(pid_s)
+        d = _owner_details(pid)
+        lines.append("[proxy]   PID      %d" % pid)
+        if d.get("name"):
+            lines.append("[proxy]   进程     %s" % d["name"])
+        if d.get("exe"):
+            lines.append("[proxy]   路径     %s" % d["exe"])
+        if d.get("started"):
+            lines.append("[proxy]   启动于   %s" % d["started"])
+        if d.get("cmd"):
+            cmd = d["cmd"]
+            if len(cmd) > 300:
+                cmd = cmd[:297] + "..."
+            lines.append("[proxy]   命令行   %s" % cmd)
+        if os.name == "nt":
+            lines.append("[proxy]   结束它   taskkill /PID %d /F" % pid)
+        else:
+            lines.append("[proxy]   结束它   kill -9 %d" % pid)
+
+    # 处置建议按"信息是否充分"分档, 不硬推某一种做法。
+    if me:
+        lines.append("[proxy] 处理: 先结束上面那个实例再启动; "
+                     "或换端口 --port 45105")
+    elif pids:
+        lines.append("[proxy] 处理: 确认上面那个程序是否需要保留 —— "
+                     "不需要就按上面的命令结束它")
+        lines.append("[proxy]       需要保留则换端口: --port 45105 "
+                     "(或 .env 里改 PORT=45105)")
+    else:
+        lines.append("[proxy] 处理: 换端口 --port 45105, "
+                     "或用 netstat -ano | findstr :%d 自己查一下" % port)
+    return lines
+
+
+
 
 def _caller_of(auth_header: str) -> str:
     """给调用方一个稳定的短标识, 用来在指标里分组。
@@ -1538,6 +1838,49 @@ class Store:
             out.append(d)
         return out
 
+    def requests(self, limit: int = 200, model: str = "",
+                 status: str = "") -> list:
+        """最近的逐请求明细, 面板表格用。
+
+        这个方法是面板 /api/requests 的唯一数据来源。它曾经在一次重构中
+        被 callers() 覆盖掉, 而路由仍然在调它 —— 结果是 AttributeError
+        在 handler 里抛出、响应直接断开, 浏览器看到的是
+        net::ERR_EMPTY_RESPONSE 而不是任何可读的错误。所以这里没有做
+        "静默返回空列表" 的降级: 方法不存在就该在 CI 里被抓到, 而不是
+        表现成"面板没数据"。
+
+        status 过滤只认 ok / err 两种粗粒度:
+            ok   -> 2xx
+            err  -> 非 2xx, 或尚未落库完成 (NULL)
+        NULL 归到 err 是有意的: in_flight 的请求或中途崩溃留下的记录,
+        对排查的人来说都属于"没成功"。
+        """
+        where, params = [], []
+        if model:
+            where.append("model = ?")
+            params.append(model)
+        if status == "err":
+            where.append("(status IS NULL OR status NOT BETWEEN 200 AND 299)")
+        elif status == "ok":
+            where.append("status BETWEEN 200 AND 299")
+        sql = "SELECT * FROM requests"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY id DESC LIMIT ?"
+        # 上限 2000: 面板一次最多画这么多行, 再多也没人看, 但请求体
+        # 会线性变大, 而这里没有分页 —— 直接夹住比信任客户端更省事。
+        params.append(max(1, min(2000, limit)))
+        self.flush()
+        rs = self._reader().execute(sql, params).fetchall()
+        out = []
+        for r in rs:
+            d = dict(r)
+            d["time"] = time.strftime("%H:%M:%S", time.localtime(d["ts"]))
+            p = d.get("prompt_tokens") or 0
+            d["cache_rate"] = ((d.get("cached_tokens") or 0) / p) if p else 0.0
+            out.append(d)
+        return out
+
     def export_csv(self, hours: float = 24) -> bytes:
         since = time.time() - hours * 3600
         self.flush()
@@ -2215,6 +2558,44 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- GET ------------------------------------------------------
     def do_GET(self):
+        """所有 GET 的兜底入口。
+
+        为什么要包一层 try/except 而不是让异常自己冒出去:
+            未捕获的异常会让 BaseHTTPRequestHandler 直接断开连接 ——
+            浏览器只看到 net::ERR_EMPTY_RESPONSE, 面板显示"连接中断",
+            而服务端连一行日志都没有。曾经 store.requests() 在一次重构
+            里被删掉, 就是靠"面板空白 + 控制台无输出"暴露的, 排查成本
+            极高。现在任何未预期的异常都会: 记一行 ERROR (prod 也记),
+            并返回一个 JSON 500, 让客户端至少能读到原因。
+        """
+        try:
+            self._do_GET()
+        except (BrokenPipeError, ConnectionResetError):
+            # 客户端提前关了页面/取消了请求, 不是服务端的问题。
+            raise
+        except Exception as e:                       # noqa: BLE001
+            self._internal_error(e)
+
+    def _internal_error(self, e):
+        """把一个未预期的异常变成可读的 500, 并留下日志。
+
+        只在响应还没开始写的时候能生效 (send_response 之后就没法改
+        状态码了), 所以这里再兜一层: 写不出去就只记日志。
+        """
+        import traceback
+        detail = "".join(traceback.format_exception_only(type(e), e)).strip()
+        self._emit(f"[ERR ] {self.command} {self.path.split('?', 1)[0]} "
+                   f"-> {detail}", level="error")
+        try:
+            sys.stderr.write(traceback.format_exc())
+        except Exception:
+            pass
+        try:
+            self._err(500, f"internal error: {detail}", "server_error")
+        except Exception:
+            pass
+
+    def _do_GET(self):
         path = self.path.split("?", 1)[0]
         qs = self._qs(self.path)
 
@@ -2313,6 +2694,15 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- POST -----------------------------------------------------
     def do_POST(self):
+        """所有 POST 的兜底入口。理由同 do_GET。"""
+        try:
+            self._do_POST()
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception as e:                       # noqa: BLE001
+            self._internal_error(e)
+
+    def _do_POST(self):
         path = self.path.split("?", 1)[0]
 
         # /api/* 与 GET 侧同样受访问鉴权保护。这个分支必须放在
@@ -2859,7 +3249,37 @@ def main():
             print(f"[proxy] 日志文件打开失败, 仅输出到控制台: {e}")
 
     ThreadingHTTPServer.daemon_threads = True
-    ThreadingHTTPServer.allow_reuse_address = True
+    # 不用 allow_reuse_address: Windows 上它允许两个进程绑同一端口,
+    # 连接会被随机分发, 表现为"面板时好时坏"。独占绑定让冲突直接失败。
+    ThreadingHTTPServer.allow_reuse_address = False
+
+    # 先探端口, 占用了就明确报错、写日志、退出。
+    # 为什么必须在 create_server 之前做:
+    #   1. 直接 bind 失败抛出的是 OSError(10048), 信息只有
+    #      "address already in use" —— 用户不知道该杀谁。
+    #   2. 更糟的情况是 Windows 下没报错就绑上了 (见 allow_reuse_address
+    #      的注释), 两个实例同时跑, 症状是"面板有时能开有时打不开",
+    #      极难归因。显式探测把这种静默错误变成启动即失败。
+    reason = port_is_free(args.host, args.port)
+    if reason:
+        report = _port_owner_report(args.host, args.port)
+        lines = ["[proxy] 启动失败: 端口 %s:%d 无法绑定 (%s)"
+                 % (args.host, args.port, reason)] + report
+        for ln in lines:
+            print(ln)
+        if Handler.log_file is not None:
+            # 日志是排查的第一现场, 这个失败必须落盘 —— 自启场景下没有
+            # 控制台给人看, 唯一能事后确认原因的就是这里。
+            # 注意 RotatingLog.write() 自带换行且是行缓冲, 不调 flush():
+            # 它没有这个方法, 在失败路径上调不存在的接口会把真正的错误
+            # 盖成 AttributeError。
+            Handler.log_file.write(
+                "===== %s 启动失败 port=%d ====="
+                % (time.strftime("%Y-%m-%d %H:%M:%S"), args.port))
+            for ln in lines:
+                Handler.log_file.write(ln)
+        sys.exit(1)
+
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
 
     base = f"http://{args.host}:{args.port}"

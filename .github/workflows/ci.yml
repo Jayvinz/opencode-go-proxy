@@ -45,7 +45,8 @@ jobs:
           python -m py_compile scripts/ci_stdlib_only.py \
             scripts/ci_e2e_cache.py scripts/ci_gbk_stdout.py \
             scripts/ci_access_key.py scripts/ci_autostart.py \
-            scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py
+            scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
+            scripts/ci_port_busy.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -111,6 +112,14 @@ jobs:
       - name: Log levels and rotation
         shell: bash
         run: python scripts/ci_logging.py
+
+      # Starting twice on the same port used to silently work on Windows
+      # (SO_REUSEADDR lets both bind) and the only symptom was a dashboard
+      # that intermittently failed to load. Now the second start must exit 1
+      # and name the process holding the port.
+      - name: Port conflict is reported, not silent
+        shell: bash
+        run: python scripts/ci_port_busy.py
 
       # Generates (but does not register) the systemd unit / launchd plist /
       # Windows launcher, so a quoting or XML bug fails here rather than on a

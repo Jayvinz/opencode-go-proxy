@@ -291,6 +291,51 @@ the 49152+ ephemeral range, which the OS hands out at random and is therefore
 more likely to be taken. If it is occupied, pass a different `--port`; no code
 change needed.
 
+#### What happens when the port is taken
+
+Startup probes the port with an exclusive socket first. If it is occupied the
+process **exits immediately (code 1)** and writes the holder's identity to both
+the console and the log file — not a bare `address already in use` for you to
+decode:
+
+```
+[proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
+[proxy] 端口 45104 上已经有一个本程序的实例在运行
+[proxy]   数据库 /home/me/opencode-go-proxy/metrics.db
+[proxy]   会话数 1
+[proxy]   PID      28820
+[proxy]   进程     python.exe
+[proxy]   路径     C:\Users\me\miniforge3\python.exe
+[proxy]   启动于   2026-12-10 21:25:11
+[proxy]   命令行   "python.exe" proxy.py --port 45104 --log-file cache.log
+[proxy]   结束它   taskkill /PID 28820 /F
+[proxy] 处理: 先结束上面那个实例再启动; 或换端口 --port 45105
+```
+
+(The messages are Chinese because the tool is primarily used in a Chinese
+environment; the structure is the point.)
+
+Deliberate choices here:
+
+* **It tells its own apart from strangers.** If `/health` answers and looks
+  like this proxy, the report says so and shows the database and session count
+  that instance is using. The right move then is to stop the old instance —
+  switching ports would leave two instances writing two different databases,
+  and the dashboard would look like it lost half its history.
+* **It prints a command, not a bare PID.** Knowing `28820` still leaves you to
+  run `tasklist | findstr` to learn what it is. So process name, executable
+  path, start time and command line all come out at once, followed by a command
+  you can paste.
+* **Failures are logged too.** A service started at logon has no console; the
+  log file is the only place to confirm what happened. The failure block lands
+  on disk headed by `===== 启动失败 port=45104 =====`.
+* **Two instances may not share a port.** The proxy explicitly disables
+  `allow_reuse_address`. On Windows `SO_REUSEADDR` means the opposite of what
+  it means on Linux: it lets **two processes bind the same port**, with
+  connections handed out at random. That produced a dashboard that loaded
+  intermittently and was very hard to attribute. Now the conflict surfaces at
+  startup.
+
 When bound to a non-loopback address the banner prints the actual LAN address,
 so you can copy it straight into a client:
 

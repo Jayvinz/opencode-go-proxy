@@ -27,6 +27,7 @@ FILES = [
     "scripts/ci_access_key.py",
     "scripts/ci_logging.py",
     "scripts/ci_dotenv.py",
+    "scripts/ci_port_busy.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]
