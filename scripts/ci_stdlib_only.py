@@ -25,6 +25,7 @@ FILES = [
     "scripts/ci_e2e_cache.py",
     "scripts/ci_gbk_stdout.py",
     "scripts/ci_access_key.py",
+    "scripts/ci_key_pool.py",
     "scripts/ci_logging.py",
     "scripts/ci_dotenv.py",
     "scripts/ci_port_busy.py",

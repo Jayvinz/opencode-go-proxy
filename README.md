@@ -36,8 +36,9 @@ exactly when that happens, and *which message broke the prefix*.
 
 Create an API key at OpenCode. It looks like `oc_sk_...`.
 
-**Or don't** — see [API keys are optional](#api-keys-are-optional) below. The
-proxy can run without any server-side key and take the key from each client.
+Upstream keys are **server-side only** — clients never bring their own. One
+key is enough to start; [Multiple upstream keys](#multiple-upstream-keys)
+covers running several.
 
 ### 2. Configure
 
@@ -46,7 +47,7 @@ git clone https://github.com/Jayvinz/opencode-go-proxy.git
 cd opencode-go-proxy
 
 cp .env.example .env      # Windows: copy .env.example .env
-# then edit .env and set OPENCODE_API_KEY (optional, see below)
+# then edit .env and set OPENCODE_API_KEY (or OPENCODE_API_KEYS)
 ```
 
 ### 3. Run
@@ -86,14 +87,16 @@ Send OpenAI-format requests to `http://127.0.0.1:45104/v1/chat/completions`.
 ```bash
 curl http://127.0.0.1:45104/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer oc_sk_your_key" \
+  -H "Authorization: Bearer unused" \
   -d '{"model":"deepseek-v4.1-flash",
        "messages":[{"role":"user","content":"hello"}],
        "stream":true}'
 ```
 
-The `Authorization` header is only needed if the server has no default key.
-See below.
+`Authorization` carries the **access password**, and only when you turned the
+gate on — replace `unused` with that password in that case. The upstream key is
+never sent by the client; see
+[Where the upstream key lives](#where-the-upstream-key-lives).
 
 ### 5. Optional: start it at login
 
@@ -148,35 +151,41 @@ To change the port or flags later, run `install` again; it overwrites.
 
 ---
 
-## API keys are optional
+## Where the upstream key lives
 
-This is the most flexible part of the design, and it covers four modes with one
-rule: **the client's key wins.**
+Upstream keys are **server-side only**. The proxy never accepts one from a
+client: `X-Upstream-Key` and similar headers are ignored outright, and
+`Authorization` is not an upstream key in any mode.
 
-| Mode | Server key | Client key | Behaviour |
-|---|---|---|---|
-| Solo use | set | anything | server key is used — clients need no configuration |
-| Shared gateway | **not set** | each user's own | every caller pays with their own key |
-| Behind another proxy | set or not | the proxy's key | that service defines the key; this one just passes it |
-| Mixed | set | some clients send one | whoever sends a key uses theirs; the rest fall back |
+Why so strict — once a client can bring its own key, `Authorization` means two
+different things depending on configuration. The failure modes are ugly: the
+access password gets forwarded upstream (leaking it), or the key pool silently
+goes unused. One meaning is worth more than the flexibility.
 
-Resolution order for every request:
+Rules, in order:
 
-1. `Authorization: Bearer <key>` from the client, if non-empty and not a
-   well-known placeholder (`unused`, `none`, `dummy`, `sk-xxx`, …)
-2. Otherwise the server's `OPENCODE_API_KEY`
-3. Otherwise `401` with a clear message
+1. Every request is served by a key from the server pool (`OPENCODE_API_KEYS`,
+   or the single `OPENCODE_API_KEY` — see
+   [Multiple upstream keys](#multiple-upstream-keys)).
+2. If the pool is empty the request gets `503` with a clear message. That is a
+   server misconfiguration, not a client problem, and the status code says so.
+3. If access gating is on, a valid password is required first; wrong or
+   missing gets `401`.
 
-**The key format is never validated.** The upstream may be any OpenAI-compatible
-service — a self-hosted gateway, a third-party relay, a corporate proxy — and
-the key format is defined by *that* service. Validating here would only create
-false negatives. If the key is wrong, the upstream returns `401` and the proxy
-passes that through verbatim, so you see the upstream's own error message.
+**The key format is never validated.** The upstream may be any
+OpenAI-compatible service, and the key format is defined by *that* service.
+A bad key reveals itself as the upstream's own `401`, passed through verbatim.
+
+> **Upgrading:** if clients were configured with their own `oc_sk_...` key (or
+> an `X-Upstream-Key` header), those values are now ignored rather than used.
+> Move the key into `.env`. An empty pool answers `503` instead of quietly
+> looking healthy.
 
 ### Per-caller accounting
 
-Keys are hashed (never stored in plaintext) into a short caller id, so when
-several people share one proxy you can see who used what:
+When gating is on, the proxy hashes the access password into a short caller id,
+so several people sharing one proxy can still be told apart. No plaintext ever
+reaches the database; with gating off every request is `default`.
 
 ```bash
 curl http://127.0.0.1:45104/api/callers?hours=24
@@ -188,29 +197,13 @@ curl http://127.0.0.1:45104/api/callers?hours=24
   "sessions": 7, "models": 2, "last_ts": 1765365000.2}]
 ```
 
-`caller` is `sha256(key)[:8]`. The plaintext key never touches the database.
+`caller` is `sha256(token)[:8]`.
 
-### Force client-supplied keys only
+### Gate access to the proxy itself
 
-If you run this for other people and don't want your own key silently funding
-them:
-
-```bash
-python3 proxy.py --require-key
-```
-
-Now a request without a usable client key gets `401`, regardless of what the
-server has configured. Useful when the machine is shared or the port is
-reachable by others.
-
-### Optional: gate access to the proxy itself
-
-`--require-key` solves "who pays". It does **not** solve "who is allowed in" —
-and those are different questions when the server has its own key configured.
-
-If `OPENCODE_API_KEY` is set and the proxy listens on anything other than
-localhost (`--host 0.0.0.0`), then **anyone who can reach the port spends your
-credit**. There is no auth in front of it. Turn on the access gate:
+Because every request now spends *your* credit, anyone who can reach the port
+is spending it. If the proxy listens on anything other than localhost
+(`--host 0.0.0.0`), turn on the access gate:
 
 ```bash
 python3 proxy.py --access-key my-secret-token
@@ -221,33 +214,12 @@ PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 Now every client must send `Authorization: Bearer my-secret-token`. Multiple
 tokens are allowed — comma or newline separated, `--access-key` may be
 repeated. A wrong or missing token gets `401`, and the message says which.
+Each token hashes to its own caller id, which is what makes per-caller
+accounting meaningful.
 
-**The meaning of `Authorization` changes when the gate is on.** This is the one
-thing to get right:
-
-| | Gating off (default) | Gating on |
-|---|---|---|
-| `Authorization` | upstream API key | **access password** |
-| `X-Upstream-Key` | — | upstream API key (optional) |
-| Upstream key used | client's, else server's | `X-Upstream-Key`, else server's |
-
-The two are kept separate on purpose. If `Authorization` were treated as the
-upstream key while gating was on, the proxy would forward your access password
-to a third party and the real call would fail with a confusing `401`. With
-gating on, the password is only ever compared locally and never leaves the
-machine.
-
-This also means gating and bring-your-own-key compose cleanly:
-
-```bash
-# proxy: gate on, no server key
-python3 proxy.py --access-key team-secret
-
-# client: password + its own upstream key
-curl -H "Authorization: Bearer team-secret" \
-     -H "X-Upstream-Key: oc_sk_client_own" \
-     http://127.0.0.1:45104/v1/chat/completions
-```
+The password is compared locally with `hmac.compare_digest` and is **never
+forwarded upstream**. That is precisely why it must not double as an upstream
+key: a header with two meanings eventually gets sent to the wrong place.
 
 Which surfaces are protected:
 
@@ -266,7 +238,9 @@ stores the token in `localStorage` and strips it from the address bar.
 shared `.env` can carry a token for the deployment that needs it while you keep
 running locally without one.
 
-Default is off, so upgrading changes nothing.
+Default is off — right for a localhost tool, and it means upgrading changes
+nothing. Bind to a non-loopback address without it and the startup banner says
+so in four lines.
 
 ### Port and bind address
 
@@ -364,6 +338,77 @@ service that only becomes exposed at the next logon.
 
 ---
 
+## Multiple upstream keys
+
+One key is fine until it runs out mid-day. The proxy can hold several and
+rotate them, with either of two policies (`--key-mode` / `OPENCODE_KEY_MODE`):
+
+| Mode | Behaviour | Use when |
+|---|---|---|
+| `serial` (default) | always use the first available key in config order; move to the next only when one is exhausted | each key has a monthly allowance you want to burn down one at a time |
+| `balance` | hash the **session id** onto a key (rendezvous hashing) | you want throughput from several accounts without hurting the cache |
+
+`balance` is deliberately not round-robin. Upstream caching is a **prefix
+cache**, so a conversation that switches keys mid-way loses the entire prefix
+and pays 5–25× more for that turn. Rendezvous hashing pins a session to one
+key, and when a key drops out only the sessions that were on it move; every
+other conversation stays where it was.
+
+Configure in `.env` (comma or newline separated, `label=key` optional):
+
+```bash
+OPENCODE_API_KEYS=main=oc_sk_aaaa, backup=oc_sk_bbbb
+OPENCODE_KEY_MODE=serial
+```
+
+The label is what the dashboard shows. Keys can themselves contain `=`
+(base64 padding), so the `label=key` split is conservative — it only triggers
+when the prefix looks like a label, what follows is long enough to be a key,
+and does not itself start with `=`. Otherwise the whole string is the key.
+
+Or on the command line, repeatable:
+
+```bash
+python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb
+```
+
+`OPENCODE_API_KEY` still works and is treated as a one-key pool, so existing
+setups are unaffected.
+
+### Eviction is decided by the upstream, not guessed
+
+| Upstream says | State | What happens |
+|---|---|---|
+| `402`, or `429` whose body mentions quota / balance / credit | `exhausted` | long cooldown: 15 min, doubling to 6 h |
+| `429` without those words | `cooling` | short cooldown: 20 s, doubling to 10 min |
+| `401`, or `403` without quota wording | `invalid` | 6 h cooldown |
+| anything else (`5xx`, timeouts, disconnects) | unchanged | the upstream is having a bad day, not the key |
+
+An expired cooldown is not instantly "healthy": the key becomes *待验证*
+(pending), gets one trial request, and returns to `active` only if that
+request succeeds. A second failure earns a longer cooldown. State is persisted
+in `metrics.db`, so restarting the proxy does not resurrect a key the upstream
+already rejected.
+
+When a request lands on a dead key it is retried on the next one **within the
+same request**. That is safe here because `401/402/403/429` all happen before
+the upstream generates anything — no tokens are billed twice. Attempts are
+capped (3), so a fully dead pool fails fast instead of hammering the upstream.
+
+If every key is unavailable the proxy answers `503` with a per-key reason
+rather than passing through a misleading upstream error. The same `503` is
+returned when no key is configured at all — the proxy always starts, the
+dashboard stays reachable, but `/v1` is honest about having nothing to spend.
+
+### In the dashboard
+
+A **Upstream Key** table shows each key's masked form, state, cooldown
+countdown, request / token / allowance totals, last used time and last error,
+with enable/disable buttons. The request table gains a `Key` column, and the
+toolbar filter narrows records — and the CSV export — to a single key.
+
+---
+
 ## Client configuration
 
 <details>
@@ -375,7 +420,7 @@ Settings → Models → add a custom model:
 |---|---|
 | Provider | Custom |
 | URL | `http://127.0.0.1:45104/v1/chat/completions` |
-| API Key | your `oc_sk_...` key |
+| API Key | the access password if gating is on; otherwise any placeholder (`unused`) |
 | Model | any id supported by the proxy, e.g. `deepseek-v4.1-flash` |
 | **Custom protocol** | **must be ON** |
 | Tool calls | on |
@@ -406,8 +451,9 @@ print(r.choices[0].message.content)
 <details>
 <summary><b>Any OpenAI-compatible tool</b></summary>
 
-Set the base URL to `http://127.0.0.1:45104/v1` and use any placeholder API key.
-Works with Cline, Continue, LiteLLM, OpenAI SDKs, and most editors.
+Set the base URL to `http://127.0.0.1:45104/v1`. Use the access password as the
+API key if gating is on, otherwise any placeholder. Works with Cline, Continue,
+LiteLLM, OpenAI SDKs, and most editors.
 </details>
 
 ---
@@ -417,6 +463,8 @@ Works with Cline, Continue, LiteLLM, OpenAI SDKs, and most editors.
 Open <http://127.0.0.1:45104/> while the proxy runs.
 
 - Token and cost totals per model, over a selectable window
+- Upstream key table: state, cooldown countdown, per-key usage, enable/disable
+- Request table filterable by model, status **and upstream key**
 - Today / this-month cards with period-over-period deltas and a month progress bar
 - Self-scaling token units: plain counts below 1000, then K / M / B / T; hover for the exact number
 - Per-request table: TTFT, duration, throughput, cache hit rate, status
@@ -434,13 +482,15 @@ anywhere.
 | `GET /` | dashboard |
 | `GET /health` | liveness probe, does not touch upstream |
 | `GET /api/summary?hours=24` | totals |
-| `GET /api/requests?limit=200` | per-request rows |
+| `GET /api/requests?limit=200&model=&status=&key=` | per-request rows, optionally narrowed to one key |
+| `GET /api/keys?hours=24` | upstream key states + per-key usage |
+| `POST /api/keys` | `{"kid": "...", "action": "enable"\|"disable"}` |
 | `GET /api/models` | model catalog |
 | `GET /api/breakdown?hours=24` | per-model aggregation |
 | `GET /api/periods?model=` | time buckets |
 | `GET /api/cache-report` | cache diagnosis summary |
 | `GET /api/callers?hours=24` | per-caller usage |
-| `GET /api/export.csv?hours=24` | CSV export |
+| `GET /api/export.csv?hours=24&key=` | CSV export |
 | `POST /v1/chat/completions` | the actual proxy |
 | `GET /v1/models` | proxied model list |
 
@@ -596,7 +646,10 @@ python proxy.py [options]
   --max-sessions N      fingerprint ring size          (default 1024)
   --no-strip            don't normalize volatile text in fingerprints
   --no-sync             skip model catalog sync at startup
-  --require-key         require client-supplied keys, ignore the server's
+  --api-keys KEY        server upstream key, repeatable; "[LABEL=]KEY"
+                        (overrides OPENCODE_API_KEYS)
+  --key-mode MODE       serial | balance              (default serial,
+                                                         env OPENCODE_KEY_MODE)
   --access-key KEY      gate the proxy behind an access password (repeatable)
   --public              force the access gate off, overriding PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug                   (default prod)
@@ -605,9 +658,11 @@ python proxy.py [options]
   --debug               same as --log-mode debug
 ```
 
-Environment: `OPENCODE_API_KEY` (**optional**), `PROXY_ACCESS_KEYS` (optional),
-`PORT`, `METRICS_DB`, `PROXY_LOG`, `OPENCODE_UPSTREAM`,
-`OPENCODE_UPSTREAM_MODELS`.
+Environment: `OPENCODE_API_KEY` (single key), `OPENCODE_API_KEYS` (multi-key
+list), `OPENCODE_KEY_MODE` (`serial` / `balance`), `PROXY_ACCESS_KEYS`
+(optional), `PORT`, `METRICS_DB`, `PROXY_LOG`, `OPENCODE_UPSTREAM`,
+`OPENCODE_UPSTREAM_MODELS`. At least one upstream key is required for `/v1` to
+work — clients cannot supply one.
 
 ---
 
@@ -664,13 +719,14 @@ real account.
 
 ### The CI checks, runnable locally
 
-CI runs the same four scripts across Linux, macOS and Windows. You can run all
-of them yourself — none of them need a key or network access:
+CI runs the same scripts across Linux and Windows. You can run all of them
+yourself — none of them need a key or network access:
 
 ```bash
 python scripts/ci_stdlib_only.py          # no third-party imports anywhere
 python scripts/ci_e2e_cache.py            # spins up both mocks, asserts reuse
 python scripts/ci_access_key.py           # access-gating matrix
+python scripts/ci_key_pool.py             # multi-key selection / eviction / persistence
 python scripts/ci_autostart.py            # unit-file generation
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
 ```
@@ -679,10 +735,11 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows-only regression
 endpoint instead of sleeping a fixed amount, and tears both down on the way out.
 It exits non-zero if the second call doesn't report cached tokens.
 
-`ci_access_key.py` walks the gating matrix: off (legacy behaviour), on with a
-server key, on without one, multiple keys via `PROXY_ACCESS_KEYS`, `--public`
-overriding it, and which endpoints are protected. It also asserts that the
-access password is never mistaken for an upstream key.
+`ci_access_key.py` walks the gating matrix: off (`Authorization` ignored), on
+with and without a pool key, multiple tokens via `PROXY_ACCESS_KEYS`, `--public`
+overriding it, and which endpoints are protected. Its mock upstream records the
+`Authorization` header it receives, so it can assert outright that what goes out
+is the pool key — never the access password, never anything the client sent.
 
 > Python 3.8 support is load-bearing, not aspirational. Annotations like
 > `dict[str, int]` raise `TypeError` at function-definition time on 3.8, so
@@ -695,15 +752,18 @@ access password is never mistaken for an upstream key.
 
 ## Security
 
-- **API keys stay local.** They are read from the request header or the
-  environment. The proxy never sends them anywhere except the upstream.
+- **Upstream keys never leave the server side.** They are read from the
+  environment (`.env`) and sent only to the upstream. Clients cannot supply
+  one, and nothing the client sends is ever forwarded as an upstream key.
 - **Keys are never stored.** Only `sha256(key)[:8]` reaches the database, for
-  per-caller grouping. Even a leaked `metrics.db` exposes no credentials.
+  per-caller grouping and for the key state table. Even a leaked `metrics.db`
+  exposes no credentials — the dashboard only ever sees a masked form
+  (`oc_sk_…a1b2`).
 - **`.env` is git-ignored.** So are `*.db` and `*.log`. Do not commit them.
 - **Binds to `127.0.0.1` by default.** Nothing on your network can reach it.
   If you change `--host` to `0.0.0.0`, you are exposing an endpoint that spends
   money. Set `--access-key` (or `PROXY_ACCESS_KEYS`) first — the proxy warns at
-  startup if a server key is configured, the bind address is not loopback, and
+  startup if a key pool is configured, the bind address is not loopback, and
   the gate is off.
 - **Access gating is off by default.** That is intentional for a localhost
   tool, and it means upgrading does not change behaviour. When the gate is on,
@@ -756,6 +816,7 @@ Linux (Ubuntu 22.04 + latest) and Windows, on Python 3.8 and 3.12:
 | Stdlib only | no third-party import anywhere |
 | Cache reuse | two identical calls; second must report cached tokens |
 | Access gating | on/off matrix, and that a password is never sent upstream |
+| Key pool | serial order, session-sticky balancing, eviction, persistence, filtering |
 | GBK console | unencodable output does not kill the process |
 
 There is deliberately **no macOS runner**. Hosted macOS minutes are billed at

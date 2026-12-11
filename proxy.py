@@ -9,14 +9,21 @@ OpenCode Go -> OpenAI 兼容本地转发层  (v4)
     * 多模态: 识别 text / image / audio / video 输入, 统计图片数量;
       图片签名对 base64 data URL 只做"长度+首段摘要", 避免大对象拖慢
     * 面板支持按模型 / 状态筛选, 展示逐模型命中率
+    * 多个上游 key: serial (用完一个换下一个) / balance (按会话粘性分摊),
+      401/402/429 自动淘汰 + 冷却 + 面板手动启停, 明细可按 key 过滤
+    * 上游 key 只在服务端: 客户端不能自带, Authorization 只表示访问口令
+      (未启用鉴权时直接忽略), 任何客户端头都不会被当作上游 key 转发
 
 启动
     OPENCODE_API_KEY=oc_sk_xxx python proxy.py [--port 8787] [--db metrics.db]
+    OPENCODE_API_KEYS="main=oc_sk_a, backup=oc_sk_b" \
+        OPENCODE_KEY_MODE=balance python proxy.py
 
 面板
     http://127.0.0.1:8787/
     /api/summary?hours=24&model=xxx
-    /api/requests?limit=200&model=xxx&status=err
+    /api/requests?limit=200&model=xxx&status=err&key=key_ab12cd34
+    /api/keys?hours=24           # 上游 key 状态与用量
     /api/models
     /api/breakdown?hours=24     # 逐模型聚合
     /api/export.csv             # 明细导出
@@ -59,7 +66,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -737,44 +743,21 @@ def _port_owner_report(host: str, port: int) -> list:
 def _caller_of(auth_header: str) -> str:
     """给调用方一个稳定的短标识, 用来在指标里分组。
 
-    只做哈希, 不存明文 key —— 数据库可能被分享或备份, 不该带着凭据。
+    只做哈希, 不存明文 —— 数据库可能被分享或备份, 不该带着凭据。
+    输入是客户端发来的访问口令 (见 _downstream_gate)。
     """
     h = hashlib.sha256(auth_header.encode("utf-8", "replace")).hexdigest()
     return "caller_" + h[:8]
 
 
-def resolve_credentials(auth_header: str, default_key: str) -> tuple[str, str, str]:
-    """决定这次请求用哪个上游 key。返回 (key, caller, error)。
-
-    设计原则: **下游自带的 key 优先。**
-
-    这样同一个代理可以服务多个场景:
-      * 单机自用     —— 服务端配一个 OPENCODE_API_KEY, 客户端随便填
-      * 多人共用     —— 服务端不配 key, 每个客户端用自己的
-      * 网关 / 中转  —— 上游是另一个中转服务, key 由该中转定义
-      * 服务端配了, 下游也带了 —— 用下游的 (它代表更具体的意图)
-
-    为什么不校验 key 格式: 上游可能是任意 OpenAI 兼容服务 (自建中转、
-    第三方 Gateway), key 的格式由那些服务自己定义, 这里无从判断。
-    校验只会制造假阴性。真正的判定交给上游 —— 它返回 401 就是无效,
-    代理如实透传, 用户看到的就是上游的原话。
-    """
-    raw = (auth_header or "").strip()
-    if raw.lower().startswith("bearer "):
-        raw = raw[7:].strip()
-
-    # 客户端常见的占位符, 视同"没有提供"
-    placeholder = {"", "none", "null", "unused", "dummy", "x",
-                   "your-api-key", "sk-xxx", "changeme", "token"}
-    if raw.lower() not in placeholder and len(raw) >= 8:
-        return raw, _caller_of(raw), ""
-
-    if default_key:
-        return default_key, "default", ""
-
-    return "", "anonymous", (
-        "no API key available: the client sent none and the server has no "
-        "OPENCODE_API_KEY configured")
+# 上游 key 只来自服务端 key 池。**客户端不能自带上游 key** ——
+# 这条规则不是可配置项:
+#   * 代理一旦接受客户端的 key, 就得同时决定"谁的额度", 于是
+#     Authorization 在不同场景下含义不同 (口令 / 上游 key), 极易把
+#     访问口令错发到上游;
+#   * 多 key 轮换与淘汰也因此失去意义 —— 池子里的 key 根本没用上。
+# 所以这里只认访问口令, X-Upstream-Key 之类的头一律忽略 (不读取),
+# 也就不会被转发出去。
 
 
 # ================================================================ 下游鉴权
@@ -814,15 +797,14 @@ def _parse_key_list(raw: str) -> list[str]:
 def check_downstream_auth(auth_header: str, access_keys: list[str]) -> str:
     """检查下游是否被允许使用这个代理。返回错误信息, 空串表示放行。
 
-    为什么需要这个, 而 resolve_credentials 不够:
-        resolve_credentials 管的是"这次请求用哪个上游 key", 它默认信任
-        调用方。一旦服务端配了 key 并且代理连到了局域网 (--host 0.0.0.0),
-        任何能访问端口的人都能白用你的额度 —— 因为代理自己不做鉴权。
-        这个开关补上那一环。
+    为什么需要这个:
+        上游 key 现在只在服务端, 所有请求都花服务端池的额度。一旦代理
+        连到了局域网 (--host 0.0.0.0), 任何能访问端口的人都能白用你的
+        额度 —— 因为代理自己不做鉴权。这个开关补上那一环。
 
     与上游 key 校验的区别:
         * 这里**必须**比对, 因为是本地白名单, 不需要问上游
-        * 上游 key 从不比对, 只透传, 由上游裁决 (格式由上游定义)
+        * 上游 key 从不比对, 也不从客户端接收, 只由服务端配置
 
     access_keys 为空 = 不启用鉴权, 直接放行。这是默认值,
     保证老用户升级后行为不变。
@@ -843,6 +825,359 @@ def check_downstream_auth(auth_header: str, access_keys: list[str]) -> str:
         if hmac.compare_digest(raw, k):
             return ""
     return "invalid proxy access key"
+
+
+# ================================================================ 上游 key 池
+
+# 这些词出现在上游错误体里, 说明"这个 key 的额度/余额用完了", 而不是
+# 偶发限流。区分很重要: 偶发限流等几十秒就该恢复, 额度用完要等一整个
+# 计费周期, 用同一个冷却时长要么恢复太慢, 要么把每次请求都撞一遍 402。
+_QUOTA_HINTS = ("quota", "insufficient", "balance", "credit", "exhaust",
+                "payment required", "out of credit", "no credit",
+                "额度", "余额", "欠费", "用尽", "超出")
+
+# label=key 里 label 允许的字符。太宽松会把 key 本身误判成 label。
+_KEY_LABEL_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,32}$")
+
+
+def _looks_like_quota(msg: str) -> bool:
+    m = (msg or "").lower()
+    return any(h in m for h in _QUOTA_HINTS)
+
+
+def _split_key_specs(raw: str) -> list[tuple[str, str]]:
+    """把 OPENCODE_API_KEYS 拆成 [(label, key)]。
+
+    支持两种写法, 用逗号或换行分隔:
+        oc_sk_aaaa, oc_sk_bbbb
+        main=oc_sk_aaaa, backup=oc_sk_bbbb
+
+    为什么 label 判定这么小心:
+        key 是 base64 风格的, 结尾常有 "="。`oc_sk_abc==` 如果按第一个 "="
+        切, 会得到 label="oc_sk_abc"、key="=", 然后每一次请求都 401, 而且
+        错误信息只说是 key 无效 —— 用户完全看不出是自己那一行写法的锅。
+        所以只在"前缀像标签 (且不像 key 的开头)、后半段 >= 8 字符、
+        后半段不以 = 开头"时才当作 label=key; 后半段里再出现的 "=" 属于
+        key 本身 (带 padding 的 key 写在 label 形式里也不会被切断)。
+    """
+    out = []
+    for part in re.split(r"[,\n\r]+", raw or ""):
+        item = part.strip()
+        if not item:
+            continue
+        label, key = "", item
+        if "=" in item:
+            cand, rest = item.split("=", 1)
+            cand, rest = cand.strip(), rest.strip()
+            looks_keyish = cand.lower().startswith(("oc_sk", "sk-", "sk_"))
+            if (_KEY_LABEL_RE.match(cand) and len(rest) >= 8
+                    and not looks_keyish and not rest.startswith("=")):
+                label, key = cand, rest
+        if key:
+            out.append((label, key))
+    return out
+
+
+def build_key_pool(raw_multi: str, single_key: str, mode: str = "serial"):
+    """把配置组装成 KeyPool。
+
+    优先级: OPENCODE_API_KEYS 里列了就用它; 没列才退回单个
+    OPENCODE_API_KEY。这样老配置 (单个 key) 的行为一字不变,
+    新配置也不用为了多 key 去删老变量。
+    """
+    specs = _split_key_specs(raw_multi)
+    if not specs and (single_key or "").strip():
+        specs = [("", single_key.strip())]
+    if mode not in ("serial", "balance"):
+        # 环境变量写错时不要静默变成 serial —— 用户以为在用负载均衡,
+        # 实际所有流量压在一个 key 上, 从面板上看不出来。
+        print(f"[proxy] OPENCODE_KEY_MODE={mode!r} 无效 (应为 serial/balance), "
+              f"按 serial 处理")
+        mode = "serial"
+    entries, seen = [], set()
+    for i, (label, key) in enumerate(specs, 1):
+        if key in seen:          # 同一个 key 写两遍只算一个, 否则轮换会自欺欺人
+            continue
+        seen.add(key)
+        entries.append(KeyEntry(key, label or ("key%d" % i)))
+    return KeyPool(entries, mode)
+
+
+class KeyEntry:
+    """一个上游 key 的运行时状态。
+
+    明文 key 只活在内存里 (面板只拿到 masked 版本)。状态机:
+        active    可用
+        cooling   偶发限流, 短冷却后自动回到可用
+        exhausted 额度用完, 长冷却后自动回到可用 (再失败就翻倍)
+        invalid   401/403, 说明 key 本身有问题, 冷却期内不再使用
+        disabled  被面板手动停用, 不会自动恢复
+
+    冷却到期不是直接置回 active, 而是"可用但待验证": available() 放行一次,
+    成功才真正转 active, 失败则按更长的冷却再来一遍。这样额度恢复的那一刻
+    不会把并发请求全砸在同一次试探上。
+    """
+
+    def __init__(self, key: str, label: str = "", kid: str = ""):
+        self.key = key
+        self.label = label or ""
+        self.kid = kid or ("key_" + hashlib.sha256(
+            key.encode("utf-8", "replace")).hexdigest()[:8])
+        self.state = "active"
+        self.until = 0.0          # cooling/exhausted/invalid 的自动恢复时刻
+        self.fails = 0            # 连续失败次数, 用于指数退避
+        self.last_error = ""
+        self.last_status = 0
+        self.last_used = 0.0
+
+    def available(self, now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        if self.state == "active":
+            return True
+        if self.state == "disabled":
+            return False
+        return now >= self.until   # cooling / exhausted / invalid
+
+    def masked(self) -> str:
+        k = self.key or ""
+        if len(k) < 12:
+            return "…" + k[-4:]
+        return k[:6] + "…" + k[-4:]
+
+    def state_label(self, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        if self.state in ("cooling", "exhausted", "invalid") and now >= self.until:
+            return "待验证"
+        return {"active": "可用", "cooling": "限流冷却", "exhausted": "额度耗尽",
+                "invalid": "无效", "disabled": "已停用"}.get(self.state, self.state)
+
+    def dump(self, now: float | None = None) -> dict:
+        """给面板 / 持久化用的视图, 不含明文 key。"""
+        now = time.time() if now is None else now
+        left = max(0, int(self.until - now)) if self.until else 0
+        return {
+            "kid": self.kid,
+            "label": self.label,
+            "masked": self.masked(),
+            "state": self.state,
+            "state_label": self.state_label(now),
+            "available": self.available(now),
+            "retry_in_s": left,
+            "until": self.until,
+            "fails": self.fails,
+            "last_status": self.last_status,
+            "last_error": self.last_error,
+            "last_used": self.last_used,
+        }
+
+
+class KeyPool:
+    """多 key 选择与淘汰。
+
+    两种模式:
+      serial   串行 —— 按配置顺序永远先用第一个, 额度用完才轮到下一个。
+               好处是账单集中、容易算清"这个月用了几个号"; 坏处是后面的
+               key 平时完全闲置。
+      balance  负载均衡 —— 按会话 id 做 rendezvous 哈希, 同一个会话尽量
+               落在同一个 key 上。这一点是硬要求, 不是优化: 上游是**前缀
+               缓存**, 同一个会话中途换 key 等于换了一份缓存, 命中率会
+               从 95% 掉到 0, 费用涨 5~25 倍。所以不能用纯轮询。
+
+    淘汰靠上游的判决 (401/402/403/429), 不猜:
+      * 405/5xx/网络错误不算 key 的锅, 不动状态 —— 否则上游抖一下就把
+        所有 key 判死, 明明还能用的号被锁住。
+      * 429 但错误体里没有额度字样 -> 短冷却 (偶发限流)
+      * 402 / 带额度字样的 429 -> 长冷却 (等计费周期重置)
+      * 401 / 不带额度字样的 403 -> 判无效, 长冷却后允许再试一次
+    """
+
+    MAX_ATTEMPTS = 3          # 单次请求最多换几个 key, 防止全挂时打满上游
+    COOL_BASE = 20.0
+    COOL_MAX = 600.0
+    EXHAUST_BASE = 900.0
+    EXHAUST_MAX = 6 * 3600.0
+    INVALID_BASE = 6 * 3600.0
+
+    def __init__(self, entries: list, mode: str = "serial"):
+        # RLock 而不是 Lock: report()/set_state() 在持锁状态下触发 on_change,
+        # 回调里会调 dump_state() 再取一次同一把锁。普通 Lock 在这里是
+        # 同线程自锁 —— 表现为"发一个请求就永久挂起", 没有任何报错。
+        self._lock = threading.RLock()
+        self.mode = mode if mode in ("serial", "balance") else "serial"
+        self.entries = list(entries)
+        self._rr = 0
+        self.on_change = None    # 状态变化后的回调 (持久化用)
+
+    def __len__(self) -> int:
+        return len(self.entries)
+
+    def by_kid(self, kid: str):
+        for e in self.entries:
+            if e.kid == kid:
+                return e
+        return None
+
+    def pick(self, sid: str = "", exclude=None, now: float | None = None):
+        """挑一个可用 key; 全部淘汰时返回 None。"""
+        skip = exclude or ()
+        with self._lock:
+            now = time.time() if now is None else now
+            cands = [e for e in self.entries
+                     if e.kid not in skip and e.available(now)]
+            if not cands:
+                return None
+            if self.mode == "serial":
+                return cands[0]          # 配置顺序即优先级
+            if sid:
+                # rendezvous (highest random weight) 哈希: 每个 key 对同一
+                # 会话算一个分, 取最高分。少一个 key 时只有原本落在它身上
+                # 的会话迁移, 其余保持不变 —— 取模做不到这一点。
+                best, best_score = None, -1
+                for e in cands:
+                    h = hashlib.sha256((e.kid + "|" + sid).encode("utf-8")).digest()
+                    score = int.from_bytes(h[:8], "big")
+                    if score > best_score:
+                        best, best_score = e, score
+                return best
+            e = cands[self._rr % len(cands)]
+            self._rr = (self._rr + 1) % len(cands)
+            return e
+
+    @staticmethod
+    def _backoff(base: float, cap: float, fails: int) -> float:
+        """指数退避, 但指数本身封顶。
+
+        不封顶的话 fails 涨到 1000 以上时 `2 ** (fails-1)` 是个超大整数,
+        乘 float 会抛 OverflowError —— 位置恰好在"把错误记到 key 上"的
+        路径里, 于是每一次失败都变成 500。虽然那个量级现实中到不了,
+        但一行 min() 就能让它变成"永远到不了"。
+        """
+        exp = min(max(int(fails) - 1, 0), 16)
+        return min(cap, base * (2 ** exp))
+
+    def report(self, entry, status: int, error: str = ""):
+        """把上游判决记到 key 上。返回新状态 (未变动时返回 None)。
+
+        只处理能归因到 key 的状态码; 其余一律不动, 避免误杀。
+        """
+        if entry is None:
+            return None
+        status = int(status or 0)
+        with self._lock:
+            now = time.time()
+            entry.last_status = status
+            if 200 <= status < 300:
+                changed = entry.state != "active" or entry.fails
+                if changed:
+                    entry.state, entry.until, entry.fails = "active", 0.0, 0
+                entry.last_used = now
+                entry.last_error = ""
+                # 只在状态真的变了才落库。成功请求是热路径, 每次都写一次
+                # keys 表等于给每个请求加一次 DELETE+INSERT —— 状态没变时
+                # 那是纯浪费, 而且会把写锁竞争带进转发路径。
+                if changed:
+                    self._notify()
+                return "active"
+            if status not in (401, 402, 403, 429):
+                return None
+            entry.fails += 1
+            entry.last_error = (error or ("HTTP %d" % status))[:200]
+            if status == 402 or _looks_like_quota(error):
+                entry.state = "exhausted"
+                entry.until = now + self._backoff(
+                    self.EXHAUST_BASE, self.EXHAUST_MAX, entry.fails)
+            elif status == 429:
+                entry.state = "cooling"
+                entry.until = now + self._backoff(
+                    self.COOL_BASE, self.COOL_MAX, entry.fails)
+            else:                       # 401 / 403 且不像额度问题
+                entry.state = "invalid"
+                entry.until = now + self.INVALID_BASE
+            self._notify()
+            return entry.state
+
+    def set_state(self, kid: str, action: str):
+        """面板手动启用/停用。返回新的 KeyEntry, 找不到返回 None。"""
+        e = self.by_kid(kid)
+        if e is None:
+            return None
+        with self._lock:
+            if action == "disable":
+                e.state, e.until = "disabled", 0.0
+            elif action == "enable":
+                e.state, e.until, e.fails = "active", 0.0, 0
+                e.last_error = ""
+            else:
+                return None
+            self._notify()
+        return e
+
+    def _notify(self):
+        """必须在持有 self._lock 时调用。异常不能打断请求路径。"""
+        cb = self.on_change
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as e:
+            sys.stderr.write(f"[proxy] key 状态持久化失败: {e!r}\n")
+
+    def max_attempts(self) -> int:
+        return max(1, min(self.MAX_ATTEMPTS, len(self.entries)))
+
+    def exhausted_message(self, now: float | None = None) -> str:
+        now = time.time() if now is None else now
+        parts = []
+        for e in self.entries:
+            if e.state == "disabled":
+                why = "已停用"
+            elif e.available(now):
+                why = "可用"
+            else:
+                left = max(0, int(e.until - now))
+                why = "%s, %d 秒后重试" % (e.state_label(now), left)
+            parts.append("%s(%s)" % (e.label or e.kid, why))
+        detail = ", ".join(parts) if parts else "未配置任何 key"
+        return ("all upstream keys are unavailable: " + detail +
+                " -- check the key status panel, or enable one manually")
+
+    def snapshot(self, now: float | None = None) -> list:
+        now = time.time() if now is None else now
+        with self._lock:
+            return [e.dump(now) for e in self.entries]
+
+    def dump_state(self) -> list:
+        with self._lock:
+            return [{"kid": e.kid, "label": e.label, "state": e.state,
+                     "until": e.until, "fails": e.fails,
+                     "last_error": e.last_error, "last_status": e.last_status}
+                    for e in self.entries]
+
+    def load_state(self, rows) -> int:
+        """恢复上次运行的判定结果。
+
+        重启不该让一个已经被上游判无效的 key 立刻复活 —— 否则每次重启都
+        要把所有坏 key 重新撞一遍 401, 日志里全是噪声。冷却到期的会自然
+        变回"待验证", 不需要人工干预。
+        """
+        n = 0
+        by_kid = {r.get("kid"): r for r in (rows or []) if r.get("kid")}
+        with self._lock:
+            for e in self.entries:
+                r = by_kid.get(e.kid)
+                if not r:
+                    continue
+                state = r.get("state") or "active"
+                if state not in ("active", "cooling", "exhausted",
+                                 "invalid", "disabled"):
+                    continue
+                e.state = state
+                e.until = float(r.get("until") or 0.0)
+                e.fails = int(r.get("fails") or 0)
+                e.last_error = r.get("last_error") or ""
+                e.last_status = int(r.get("last_status") or 0)
+                n += 1
+        return n
 
 
 # ================================================================ 归一化
@@ -1537,11 +1872,26 @@ CREATE TABLE IF NOT EXISTS requests (
   video_count    INTEGER DEFAULT 0,
   modalities     TEXT    DEFAULT 'text',
   error          TEXT    DEFAULT '',
-  in_flight      INTEGER DEFAULT 1
+  in_flight      INTEGER DEFAULT 1,
+  key_id         TEXT    DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
 CREATE INDEX IF NOT EXISTS idx_req_stat  ON requests(status);
+-- 注意: idx_req_key 不在这里建。老库的 requests 表还没有 key_id 列,
+-- SCHEMA 是先于 _migrate() 执行的, 在这里建索引会直接报 no such column,
+-- 整个启动就挂了。放到 _migrate() 补完列之后。
+
+CREATE TABLE IF NOT EXISTS keys (
+  kid         TEXT PRIMARY KEY,
+  label       TEXT DEFAULT '',
+  state       TEXT DEFAULT 'active',
+  until       REAL DEFAULT 0,
+  fails       INTEGER DEFAULT 0,
+  last_error  TEXT DEFAULT '',
+  last_status INTEGER DEFAULT 0,
+  updated_at  REAL
+);
 
 CREATE TABLE IF NOT EXISTS models (
   id            TEXT PRIMARY KEY,
@@ -1647,23 +1997,29 @@ class Store:
                          ("cost_usd", "REAL"), ("list_cost_usd", "REAL"),
                          ("allowance_usd", "REAL"),
                          ("billing_source", "TEXT DEFAULT ''"),
-                         # 下游身份: 自带 key 的调用方按 key 归类, 便于多个
-                         # 用户/项目共用一个代理时分别看账
-                         ("caller", "TEXT DEFAULT 'default'")):
+                         # 调用方身份: 启用访问鉴权后按访问口令的哈希归类,
+                         # 便于给不同的人/项目分别发口令、分开看账
+                         ("caller", "TEXT DEFAULT 'default'"),
+                         # 实际服务这次请求的上游 key (池里的 kid)。
+                         # 面板按它过滤/统计。老库里可能是 caller 短码
+                         # (旧版允许客户端自带上游 key 时留下的)。
+                         ("key_id", "TEXT DEFAULT ''")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_req_key ON requests(key_id)")
 
     # -- 写入 -----------------------------------------------------
     def begin(self, **kw) -> int:
         cols = ["rid", "ts", "model", "stream", "sid", "match_len",
                 "image_count", "audio_count", "video_count", "modalities",
-                "caller"]
+                "caller", "key_id"]
         vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
                 kw.get("model", ""), 1 if kw.get("stream") else 0,
                 kw.get("sid", ""), kw.get("match_len", 0),
                 kw.get("image_count", 0), kw.get("audio_count", 0),
                 kw.get("video_count", 0), kw.get("modalities", "text"),
-                kw.get("caller", "default")]
+                kw.get("caller", "default"), kw.get("key_id", "")]
         sql = f"INSERT INTO requests ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})"
         with self._lock:
             cur = self._conn.execute(sql, vals)
@@ -1674,7 +2030,8 @@ class Store:
         allowed = ("status", "ttft_ms", "duration_ms", "gen_ms", "speed_tps",
                    "prompt_tokens", "cached_tokens", "output_tokens",
                    "reasoning_tokens", "cost_usd", "list_cost_usd",
-                   "allowance_usd", "billing_source", "error", "stream")
+                   "allowance_usd", "billing_source", "error", "stream",
+                   "key_id")
         sets, vals = ["in_flight=0"], []
         for k, v in kw.items():
             if k in allowed:
@@ -1708,6 +2065,18 @@ class Store:
         vals.append(rowid)
         with self._lock:
             self._conn.execute(f"UPDATE requests SET {','.join(sets)} WHERE id=?", vals)
+            self._mark_dirty()
+
+    def set_key(self, rowid: int, key_id: str):
+        """只改这一行的归属 key, 不动 in_flight / status。
+
+        换 key 重试时用。不能复用 finish(): 它会把 in_flight 置 0, 于是
+        面板在请求还在跑的时候就已经把它当成"已结束", summary 的进行中
+        计数也会少一个。
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE requests SET key_id=? WHERE id=?", (key_id, rowid))
             self._mark_dirty()
 
     def mark_stale(self):
@@ -2000,7 +2369,7 @@ class Store:
         """按调用方聚合。
 
         多人共用一个代理时, '谁在用、用了多少' 是最先要回答的问题。
-        caller 是下游 key 的哈希短码, 不存明文。
+        caller 是访问口令的哈希短码, 不存明文; 未启用鉴权时全部是 default。
         """
         since = time.time() - hours * 3600
         self.flush()
@@ -2057,7 +2426,7 @@ class Store:
         return out
 
     def requests(self, limit: int = 200, model: str = "",
-                 status: str = "") -> list:
+                 status: str = "", key_id: str = "") -> list:
         """最近的逐请求明细, 面板表格用。
 
         这个方法是面板 /api/requests 的唯一数据来源。它曾经在一次重构中
@@ -2072,18 +2441,14 @@ class Store:
             err  -> 非 2xx, 或尚未落库完成 (NULL)
         NULL 归到 err 是有意的: in_flight 的请求或中途崩溃留下的记录,
         对排查的人来说都属于"没成功"。
+
+        key_id 过滤: 传具体 kid 精确匹配。老库里可能还有 `caller_*` 的
+        历史行 (旧版允许客户端自带上游 key), 现在只可能被"全部 Key"包含。
         """
-        where, params = [], []
-        if model:
-            where.append("model = ?")
-            params.append(model)
-        if status == "err":
-            where.append("(status IS NULL OR status NOT BETWEEN 200 AND 299)")
-        elif status == "ok":
-            where.append("status BETWEEN 200 AND 299")
+        clause, params = self._request_filter(model, status, key_id)
         sql = "SELECT * FROM requests"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
+        if clause:
+            sql += " WHERE " + clause
         sql += " ORDER BY id DESC LIMIT ?"
         # 上限 2000: 面板一次最多画这么多行, 再多也没人看, 但请求体
         # 会线性变大, 而这里没有分页 —— 直接夹住比信任客户端更省事。
@@ -2099,22 +2464,103 @@ class Store:
             out.append(d)
         return out
 
-    def export_csv(self, hours: float = 24) -> bytes:
+    @staticmethod
+    def _request_filter(model: str = "", status: str = "",
+                        key_id: str = "") -> tuple[str, list]:
+        """把面板的三个筛选条件翻译成 SQL。明细和 CSV 共用, 免得两处口径漂移。"""
+        where, params = [], []
+        if model:
+            where.append("model = ?")
+            params.append(model)
+        if status == "err":
+            where.append("(status IS NULL OR status NOT BETWEEN 200 AND 299)")
+        elif status == "ok":
+            where.append("status BETWEEN 200 AND 299")
+        if key_id:
+            where.append("key_id = ?")
+            params.append(key_id)
+        return " AND ".join(where), params
+
+    def key_stats(self, hours: float = 24.0) -> list:
+        """按 key 聚合, 给面板的 key 状态表用。
+
+        这里只算"这个 key 服务了多少", 不代表上游的剩余额度 ——
+        剩余额度上游不提供接口, 只能靠错误码间接判断 (见 KeyPool.report)。
+        """
         since = time.time() - hours * 3600
         self.flush()
-        rs = self._reader().execute(
-            "SELECT * FROM requests WHERE ts >= ? ORDER BY id DESC", [since]).fetchall()
+        rs = self._reader().execute("""
+                SELECT COALESCE(key_id, '') key_id,
+                       COUNT(*) total,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN 1 ELSE 0 END) ok,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN prompt_tokens ELSE 0 END) prompt,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN cached_tokens ELSE 0 END) cached,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN output_tokens ELSE 0 END) output,
+                       SUM(CASE WHEN status BETWEEN 200 AND 299 THEN allowance_usd ELSE 0 END) allowance,
+                       MAX(ts) last_ts
+                FROM requests WHERE ts >= ?
+                GROUP BY key_id""", [since]).fetchall()
+        out = []
+        for r in rs:
+            p, c = r["prompt"] or 0, r["cached"] or 0
+            out.append({
+                "key_id": r["key_id"] or "",
+                "total": r["total"] or 0,
+                "ok": r["ok"] or 0,
+                "prompt_tokens": p,
+                "cached_tokens": c,
+                "output_tokens": r["output"] or 0,
+                "cache_rate": (c / p) if p else 0.0,
+                "allowance_usd": r["allowance"] or 0.0,
+                "last_ts": r["last_ts"],
+            })
+        return out
+
+    # -- key 状态持久化 -------------------------------------------
+    def load_key_states(self) -> list:
+        try:
+            rs = self._reader().execute(
+                "SELECT * FROM keys").fetchall()
+            return [dict(r) for r in rs]
+        except sqlite3.Error:
+            return []
+
+    def save_key_states(self, rows: list):
+        """整表覆盖写入。key 数量是个位数, 简单比增量可靠。"""
+        now = time.time()
+        with self._lock:
+            self._conn.execute("DELETE FROM keys")
+            self._conn.executemany(
+                "INSERT INTO keys (kid,label,state,until,fails,last_error,"
+                "last_status,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                [(r.get("kid", ""), r.get("label", ""), r.get("state", "active"),
+                  r.get("until") or 0.0, r.get("fails") or 0,
+                  (r.get("last_error") or "")[:200], r.get("last_status") or 0,
+                  now) for r in rows if r.get("kid")])
+            self._mark_dirty()
+
+    def export_csv(self, hours: float = 24, key_id: str = "") -> bytes:
+        since = time.time() - hours * 3600
+        clause, params = self._request_filter("", "", key_id)
+        sql = "SELECT * FROM requests WHERE ts >= ?"
+        params = [since] + params
+        if clause:
+            sql += " AND " + clause
+        sql += " ORDER BY id DESC"
+        self.flush()
+        rs = self._reader().execute(sql, params).fetchall()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["时间", "模型", "流式", "状态", "首字ms", "持续ms", "生成ms",
-                    "速度t/s", "输入", "缓存命中", "命中率", "输出", "推理",
-                    "实扣USD", "牌价USD", "额度USD", "计费来源",
+        w.writerow(["时间", "模型", "流式", "状态", "Key", "首字ms", "持续ms",
+                    "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
+                    "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
                     "图片", "模态", "会话", "匹配", "错误"])
         for r in rs:
             p, c = r["prompt_tokens"] or 0, r["cached_tokens"] or 0
             w.writerow([
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
                 r["model"], "是" if r["stream"] else "否", r["status"] or "",
+                r["key_id"] or "",
                 None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
                 None if r["duration_ms"] is None else round(r["duration_ms"], 1),
                 None if r["gen_ms"] is None else round(r["gen_ms"], 1),
@@ -2145,19 +2591,22 @@ class Store:
 class ModelCatalog:
     """从上游拉模型目录并落库; 失败不阻塞服务。"""
 
-    def __init__(self, store: Store, api_key: str):
+    def __init__(self, store: Store, pool=None):
         self.store = store
-        self.api_key = api_key
+        self.pool = pool            # KeyPool | None
         self.last_error = ""
         self.last_sync = 0.0
 
     def sync(self, key: str = "") -> int:
-        """同步模型目录。key 为空时用自己的, 也为空就跳过 (不报错)。
+        """同步模型目录。key 为空时从 key 池里挑一个可用 key。
 
-        服务端没配 key (纯下游自带模式) 时这里拉到东西才奇怪,
-        所以静默返回 0, 不打扰用户。
+        池子空 (服务端没配 key) 时这里拉到东西才奇怪, 所以静默返回 0,
+        不打扰用户 —— 真正影响可用性的是 /v1 请求, 那里会明确报 503。
         """
-        k = (key or self.api_key or "").strip()
+        k = (key or "").strip()
+        if not k and self.pool is not None:
+            e = self.pool.pick("")
+            k = e.key if e else ""
         if not k:
             self.last_error = "no key"
             return 0
@@ -2322,6 +2771,13 @@ tbody tr:hover td{background:#151b26}
 .pill.s{color:var(--accent);border-color:#2b4a73;background:#16243a}
 .pill.n{color:var(--dim)}
 .pill.mm{color:var(--violet);border-color:#4c3070;background:#241a33}
+.pill.ok{color:var(--ok);border-color:#2a5d47;background:#12261d}
+.pill.warn{color:var(--warn);border-color:#5e4720;background:#241d10}
+.pill.err{color:var(--err);border-color:#5c2c30;background:#241315}
+.pill.off{color:var(--faint)}
+.klabel{color:var(--fg);font-weight:600}
+.kmask{color:var(--faint);font-size:11px}
+.small{font-size:11px}
 .bar{display:inline-block;vertical-align:middle;width:52px;height:4px;margin-right:6px;
   border-radius:2px;background:var(--line);overflow:hidden}
 .bar i{display:block;height:100%;background:var(--ok)}
@@ -2371,6 +2827,8 @@ tbody tr:hover td{background:#151b26}
     <option value="ok">仅成功</option>
     <option value="err">仅失败</option>
   </select>
+  <label class="sr-only" for="f-key">Key 筛选</label>
+  <select id="f-key"><option value="">全部 Key</option></select>
   <span class="sep" aria-hidden="true"></span>
   <button class="btn" id="btn-refresh" type="button">
     <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13.4 8a5.4 5.4 0 1 1-1.6-3.8M13.6 2.6V5.2h-2.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -2446,6 +2904,26 @@ tbody tr:hover td{background:#151b26}
 </div>
 
 <section>
+  <h2>上游 Key <em id="h-keys"></em></h2>
+  <div class="twrap" role="region" aria-label="上游 Key 状态" tabindex="0">
+    <table class="wide">
+      <caption class="sr-only">各上游 Key 的可用状态、模式与用量</caption>
+      <thead><tr>
+        <th class="l" scope="col">Key</th><th class="l" scope="col">状态</th>
+        <th class="l" scope="col">模式</th>
+        <th scope="col">请求</th><th scope="col">成功</th>
+        <th class="g" scope="col">输出</th><th scope="col">命中率</th>
+        <th class="g" scope="col">额度$</th>
+        <th class="l" scope="col">最近使用</th>
+        <th class="l" scope="col">最近错误</th>
+        <th scope="col">操作</th>
+      </tr></thead>
+      <tbody id="rows-key"><tr><td colspan="11" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section>
   <h2>逐模型汇总 <em id="h-break"></em></h2>
   <div class="twrap" role="region" aria-label="逐模型汇总" tabindex="0">
     <table>
@@ -2471,6 +2949,7 @@ tbody tr:hover td{background:#151b26}
       <caption class="sr-only">最近 200 条请求的明细记录</caption>
       <thead><tr>
         <th class="l" scope="col">时间</th><th class="l" scope="col">模型</th>
+        <th class="l" scope="col">Key</th>
         <th class="l" scope="col">模式</th><th scope="col">状态</th>
         <th class="g" scope="col">首字</th><th scope="col">持续</th>
         <th scope="col">速度 t/s</th>
@@ -2479,7 +2958,7 @@ tbody tr:hover td{background:#151b26}
         <th class="g" scope="col">额度$</th>
         <th class="g" scope="col">模态</th><th class="l" scope="col">会话/匹配</th>
       </tr></thead>
-      <tbody id="rows"><tr><td colspan="15" class="empty">等待请求…</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="16" class="empty">等待请求…</td></tr></tbody>
     </table>
   </div>
 </section>
@@ -2553,7 +3032,7 @@ function delta(label, cur, prev){
        + `${ARROW}${txt}<span class="dl">${label}</span></span>`;
 }
 
-let lastTop = null, modelList = [], busy = false;
+let lastTop = null, modelList = [], busy = false, keyMap = {}, keyMode = 'serial', keyOptSig = '';
 
 // 开启下游鉴权后, /api/* 需要凭据。浏览器没法自己加 Authorization 头,
 // 所以: 打开面板时可以在 URL 上带 ?key=xxx, 存进 localStorage 后清掉地址栏,
@@ -2592,7 +3071,87 @@ function afetch(url, opt){
 function q(){ return {
   hours: $('f-hours').value,
   model: $('f-model').value,
-  status: $('f-status').value }; }
+  status: $('f-status').value,
+  key: $('f-key').value }; }
+
+// key_id -> 展示名。池里的 key 用它的 label。老库里可能还有 caller_* 行
+// (旧版允许客户端自带上游 key 时留下的), 标注成"旧版自带"而不是当成现役 key。
+function keyName(kid){
+  if(!kid) return '—';
+  if(keyMap[kid]) return keyMap[kid];
+  if(kid.indexOf('caller_')===0) return '旧版自带';
+  return kid;
+}
+
+// 上游 key 状态表。状态与用量来自后端: 可用性由错误码判定 (见 KeyPool),
+// 用量来自 requests 表按 key_id 聚合 —— 两件事都不在前端猜。
+function renderKeys(d){
+  keyMode = d.mode || 'serial';
+  const ks = d.keys || [];
+  keyMap = {};
+  ks.forEach(k=>{ keyMap[k.kid] = k.label || k.kid; });
+
+  // 过滤下拉: 只列配置里的 key
+  // 选项集合没变就不重建 —— 每秒重建一次会把用户正在操作的 select 关掉。
+  const sel = $('f-key'), cur = sel.value;
+  const optSig = ks.map(k=>k.kid+':'+(k.label||'')+':'+k.state_label).join('|');
+  if(optSig !== keyOptSig){
+    keyOptSig = optSig;
+    sel.innerHTML = '<option value="">全部 Key</option>'
+      + ks.map(k=>`<option value="${esc(k.kid)}">${esc(k.label||k.kid)} · ${esc(k.state_label)}</option>`).join('');
+    if(cur && [...sel.options].some(o=>o.value===cur)) sel.value = cur;
+  }
+
+  $('h-keys').textContent = !ks.length ? '未配置'
+    : `${ks.length} 个 · ${d.available} 可用 · ${keyMode==='serial'?'串行':'负载均衡'}`;
+
+  const tone = st => st==='active' ? 'ok'
+    : st==='cooling' ? 'warn'
+    : (st==='exhausted'||st==='invalid') ? 'err' : 'off';
+  const modeCell = `<span class="pill ${keyMode==='serial'?'n':'s'}">`
+    + `${keyMode==='serial'?'串行':'均衡'}</span>`;
+
+  let rows = ks.map(k=>{
+    const t = tone(k.state);
+    const left = k.retry_in_s ? ` · ${k.retry_in_s}s` : '';
+    const err = k.last_error
+      ? `<span class="small" title="${esc(k.last_error)}">`
+        + `${esc(String(k.last_status||''))} ${esc(k.last_error.slice(0,42))}</span>`
+      : '<span class="dim">—</span>';
+    const action = k.state === 'disabled'
+      ? `<button class="btn" data-kid="${esc(k.kid)}" data-act="enable" type="button">启用</button>`
+      : `<button class="btn" data-kid="${esc(k.kid)}" data-act="${k.state==='active'?'disable':'enable'}" type="button">${k.state==='active'?'停用':'启用'}</button>`;
+    return `<tr>
+      <td class="l"><span class="klabel">${esc(k.label||k.kid)}</span>
+        <span class="kmask">${esc(k.masked)}</span></td>
+      <td class="l"><span class="pill ${t}">${esc(k.state_label)}${left}</span></td>
+      <td class="l">${modeCell}</td>
+      <td>${num(k.total)}</td>
+      <td class="ok">${num(k.ok)}</td>
+      <td class="g">${tok(k.output_tokens, true)}</td>
+      <td class="${k.cache_rate>0?'ok':'dim'}">${(k.cache_rate*100).toFixed(1)}%</td>
+      <td class="g dim">${k.allowance_usd?money(k.allowance_usd):'—'}</td>
+      <td class="l dim">${k.last_ts?new Date(k.last_ts*1000).toLocaleTimeString('zh-CN',{hour12:false}):'—'}</td>
+      <td class="l">${err}</td>
+      <td>${action}</td>
+    </tr>`;
+  });
+  $('rows-key').innerHTML = rows.length ? rows.join('')
+    : '<tr><td colspan="11" class="empty">未配置上游 key，请先在 .env 里设置 OPENCODE_API_KEYS</td></tr>';
+}
+
+// 启用/停用走事件委托 —— 每次 tick 都会重画表格, 直接绑在按钮上会丢。
+$('rows-key').addEventListener('click', async ev=>{
+  const b = ev.target.closest('button[data-kid]');
+  if(!b) return;
+  b.disabled = true;
+  try{
+    await afetch('/api/keys', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({kid: b.dataset.kid, action: b.dataset.act})});
+    await tick();
+  }catch(e){ b.disabled = false; }
+});
 
 async function loadModels(){
   try{
@@ -2641,14 +3200,17 @@ function fillPeriod(P, key, prevKey, id){
 async function tick(){
   if(busy) return;          // 上一轮还没回来就跳过, 否则慢请求会把队排爆
   busy = true;
-  const {hours,model,status} = q();
+  const {hours,model,status,key} = q();
   try{
     const qs = `hours=${hours}&model=${encodeURIComponent(model)}`;
-    const [s,b,r] = await Promise.all([
+    const [s,b,r,k] = await Promise.all([
       afetch('/api/summary?'+qs).then(x=>x.json()),
       afetch('/api/breakdown?hours='+hours).then(x=>x.json()),
-      afetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`).then(x=>x.json())
+      afetch(`/api/requests?limit=200&model=${encodeURIComponent(model)}&status=${status}`
+             + `&key=${encodeURIComponent(key)}`).then(x=>x.json()),
+      afetch('/api/keys?hours='+hours).then(x=>x.json())
     ]);
+    renderKeys(k);
     $('dot').classList.add('on');
     $('meta').innerHTML =
       `<span class="chip">成功 <b class="ok">${num(s.ok)}</b></span>`
@@ -2712,7 +3274,7 @@ async function tick(){
     // ---- 明细 ----
     $('h-req').textContent = r.length ? '最近 ' + r.length + ' 条' : '';
     const tb = $('rows');
-    if(!r.length){ tb.innerHTML='<tr><td colspan="15" class="empty">暂无记录</td></tr>'; return; }
+    if(!r.length){ tb.innerHTML='<tr><td colspan="16" class="empty">暂无记录</td></tr>'; return; }
     const isNew = lastTop && r[0] && r[0].rid !== lastTop;
     tb.innerHTML = r.map((x,i)=>{
       const inflight = x.in_flight===1;
@@ -2724,6 +3286,7 @@ async function tick(){
       return `<tr class="${i===0&&isNew?'flash':''}">
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
+        <td class="l dim" title="${esc(x.key_id||'')}">${esc(keyName(x.key_id))}</td>
         <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span></td>
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
@@ -2748,7 +3311,10 @@ async function tick(){
 }
 
 $('btn-refresh').onclick = () => { tick(); };
-$('btn-csv').onclick = () => { location.href = '/api/export.csv?hours=' + q().hours; };
+$('btn-csv').onclick = () => {
+  location.href = '/api/export.csv?hours=' + q().hours
+    + '&key=' + encodeURIComponent(q().key);
+};
 $('btn-sync').onclick = async () => {
   const b = $('btn-sync'); const label = b.innerHTML;
   b.innerHTML = '同步中…'; b.disabled = true;
@@ -2763,6 +3329,7 @@ $('btn-sync').onclick = async () => {
 $('f-hours').addEventListener('change', tick);
 $('f-model').addEventListener('change', tick);
 $('f-status').addEventListener('change', tick);
+$('f-key').addEventListener('change', tick);
 
 // 标签页不可见时不轮询 —— 后台标签每秒烧三次查询没有意义
 loadModels().then(tick);
@@ -2776,7 +3343,8 @@ document.addEventListener('visibilitychange', ()=>{ if(!document.hidden) tick();
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    api_key = ""
+    # 上游 key 池。单 key 配置时池里也只有一个元素, 行为与旧版一致。
+    key_pool: KeyPool | None = None
     # 下游鉴权白名单。空 = 不启用 (默认), 保持老行为。
     access_keys: list = []
     registry: SessionRegistry | None = None
@@ -2967,32 +3535,72 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": {"type": typ, "message": msg}})
 
     # -- 鉴权入口 -------------------------------------------------
-    def _credentials(self):
-        """解析这次请求的 (上游 key, caller, 错误)。
+    def _downstream_gate(self) -> tuple[str, str]:
+        """过访问鉴权。返回 (错误, caller)。
 
-        两个概念必须分清, 否则会把访问密码当上游 key 发出去:
-          访问凭据 —— "你能不能使用这个代理" (PROXY_ACCESS_KEYS 白名单)
-          上游 key —— "这次请求花谁的额度"
+        两个概念现在只剩一个: `Authorization` **只表示访问口令**
+        (PROXY_ACCESS_KEYS 白名单), 上游 key 永远来自服务端 key 池。
+        客户端不能自带上游 key —— 见文件上方那段说明。
 
-        未启用鉴权时, 两者共用 Authorization, 行为与旧版完全一致。
-        启用鉴权后, Authorization 变成访问凭据, 上游 key 改由
-        X-Upstream-Key 指定; 不指定就用服务端默认 key。
-        这样"服务端配了 key + 要求下游鉴权"和"下游自带自己的 key"
-        两个需求不会互相踩。
+        未启用鉴权时 Authorization 不参与任何判断, 也绝不转发: 本地单机
+        工具默认就不需要口令, 但也不能把客户端随手填的值当成上游 key。
         """
         auth = self.headers.get("Authorization", "")
-        up_hdr = self.headers.get("X-Upstream-Key", "")
-
         if not self.access_keys:
-            # 未启用鉴权: 老行为, Authorization 就是上游 key
-            return resolve_credentials(up_hdr or auth, self.api_key)
-
+            return "", "default"
         err = check_downstream_auth(auth, self.access_keys)
         if err:
-            return "", "anonymous", err
-        # 鉴权通过。上游 key 只认 X-Upstream-Key 或服务端默认值,
-        # 绝不回退到 Authorization —— 那是访问密码, 不是上游 key。
-        return resolve_credentials(up_hdr, self.api_key)
+            return err, "anonymous"
+        # 口令本身做哈希当 caller: 多人共用时仍能分账, 但库里没有明文。
+        # 先剥掉 "Bearer ": 同一个口令带不带前缀应该算同一个人。
+        token = (auth or "").strip()
+        if token.lower().startswith("bearer "):
+            token = token[7:].strip()
+        return "", _caller_of(token)
+
+    def _acquire_upstream(self, sid: str) -> tuple[str, str, str, str, object, int]:
+        """为这次请求从服务端池里选定上游 key。
+
+        返回 (key, key_id, caller, 错误, KeyEntry|None, http_status)。
+        池空时返回 503 而不是 401 —— 这是服务端没配置, 不是客户端的问题。
+        """
+        gerr, caller = self._downstream_gate()
+        if gerr:
+            return "", "", "anonymous", gerr, None, 401
+
+        pool = self.key_pool
+        if pool is None or not len(pool):
+            return "", "", caller, (
+                "server has no upstream key configured: set OPENCODE_API_KEYS "
+                "(or OPENCODE_API_KEY) in .env"), None, 503
+        entry = pool.pick(sid)
+        if entry is None:
+            return "", "", caller, pool.exhausted_message(), None, 503
+        return entry.key, entry.kid, caller, "", entry, 0
+
+    def _key_panel(self, hours: float) -> dict:
+        """key 状态 + 用量, 面板 /api/keys 的数据源。
+
+        只统计池里的 key。老库里可能残留 `caller_*` 行 (旧版允许客户端
+        自带上游 key 时留下的), 它们不属于任何池 key, 不会出现在这里。
+        """
+        pool = self.key_pool
+        if pool is None:
+            return {"mode": "serial", "count": 0, "available": 0, "keys": []}
+        stats = {r["key_id"]: r for r in self.store.key_stats(hours)}
+        keys = pool.snapshot()
+        for k in keys:
+            s = stats.get(k["kid"]) or {}
+            k["total"] = s.get("total", 0)
+            k["ok"] = s.get("ok", 0)
+            k["output_tokens"] = s.get("output_tokens", 0)
+            k["cache_rate"] = s.get("cache_rate", 0.0)
+            k["allowance_usd"] = s.get("allowance_usd", 0.0)
+            k["last_ts"] = s.get("last_ts")
+        return {"mode": pool.mode,
+                "count": len(keys),
+                "available": sum(1 for k in keys if k["available"]),
+                "keys": keys}
 
     @staticmethod
     def _qs(path: str) -> dict:
@@ -3091,7 +3699,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/requests":
             self._json(200, self.store.requests(
-                self._f(qs, "limit", 200, int), qs.get("model", ""), qs.get("status", "")))
+                self._f(qs, "limit", 200, int), qs.get("model", ""),
+                qs.get("status", ""), qs.get("key", "")))
+            return
+
+        if path == "/api/keys":
+            self._json(200, self._key_panel(self._f(qs, "hours", 24)))
             return
 
         if path == "/api/models":
@@ -3099,7 +3712,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/export.csv":
-            data = self.store.export_csv(self._f(qs, "hours", 24))
+            data = self.store.export_csv(self._f(qs, "hours", 24), qs.get("key", ""))
             name = time.strftime("opencode-%Y%m%d-%H%M%S.csv")
             self._send(200, data, "text/csv; charset=utf-8",
                        {"Content-Disposition": f'attachment; filename="{name}"'})
@@ -3121,9 +3734,10 @@ class Handler(BaseHTTPRequestHandler):
                 if aerr:
                     self._err(401, aerr, "authentication_error")
                     return
-            # 鉴权通过后再谈上游 key。没有可用 key 时退化为本地缓存目录,
-            # 这样客户端在没配 key 时也能先看到模型再决定用哪个 (而不是直接 401)。
-            mk, _caller, _err = self._credentials()
+            # 鉴权通过后再谈上游 key。池子空 (或瞬时全部冷却) 时退化为本地
+            # 缓存目录: 列模型不花钱, 没必要因为上游不可用就连模型列表都拿不到。
+            # 真正花钱的 /v1/chat/completions 才会明确返回 503。
+            mk, _kid, _caller, _err, _entry, _code = self._acquire_upstream("")
             if mk:
                 try:
                     req = urllib.request.Request(UPSTREAM_MODELS, headers={
@@ -3153,6 +3767,50 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                       # noqa: BLE001
             self._internal_error(e)
 
+    def _send_upstream(self, payload: bytes, headers: dict):
+        """发一次 POST 到上游。返回 (resp, conn, acq_ms, was_reused, err)。
+
+        只重试"确定请求体没送达"的失败 —— 详见 _do_POST 里那段说明。
+        resp 为 None 表示这一轮彻底失败, err 是原因。
+        """
+        conn = resp = None
+        last_err = None
+        acq_ms = 0.0
+        was_reused = False
+        for attempt in (0, 1):
+            t_acq = time.perf_counter()
+            c = self.pool.acquire()
+            acq_ms = (time.perf_counter() - t_acq) * 1000
+            # 本次拿到的到底是复用的连接还是新建的 —— 累计计数器回答不了
+            # 这个问题, 而"每次都新建"正是 TLS 握手 370ms 的来源。
+            was_reused = getattr(c, "_from_pool", False)
+            sent = False
+            try:
+                c.request("POST", self.pool.path, body=payload, headers=headers)
+                sent = True          # 请求已写出, 此后失败一律不重试
+                resp = c.getresponse()
+                conn = c
+                return resp, conn, acq_ms, was_reused, None
+            except (http.client.RemoteDisconnected,
+                    http.client.BadStatusLine) as e:
+                # 请求可能已送达并计费, 重试会二次扣费 -> 不重试。
+                # 顺序要紧: RemoteDisconnected 同时继承 ConnectionResetError,
+                # 放在下面那一条分支之后会被它先捕获, 这个分支就成了死代码。
+                self.pool.release(c, ok=False)
+                last_err = e
+                break
+            except (BrokenPipeError, ConnectionResetError,
+                    ConnectionAbortedError) as e:
+                self.pool.release(c, ok=False)
+                last_err = e
+                if sent or attempt == 1:
+                    break
+            except Exception as e:
+                self.pool.release(c, ok=False)
+                last_err = e
+                break
+        return None, None, acq_ms, was_reused, last_err
+
     def _do_POST(self):
         path = self.path.split("?", 1)[0]
 
@@ -3165,6 +3823,37 @@ class Handler(BaseHTTPRequestHandler):
             if aerr:
                 self._err(401, aerr, "authentication_error")
                 return
+
+        if path == "/api/keys":
+            # 只接受 application/json: 这是一个改状态的口子 (启用/停用 key)。
+            # 浏览器里对被访问的 127.0.0.1 发 application/json 会先发 CORS
+            # 预检, 而本代理不返回 CORS 头, 预检必失败 —— 等于挡住第三方页面
+            # 顺手把它关掉。text/plain 的"简单请求"过不了这道检查。
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                self._err(415, "POST /api/keys requires Content-Type: application/json",
+                          "invalid_request_error")
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception as e:
+                self._err(400, f"invalid json: {e}", "invalid_request_error")
+                return
+            if not isinstance(body, dict):
+                self._err(400, "body must be a JSON object", "invalid_request_error")
+                return
+            if self.key_pool is None:
+                self._err(400, "no key pool configured", "invalid_request_error")
+                return
+            kid = str(body.get("kid") or "")
+            action = str(body.get("action") or "")
+            e = self.key_pool.set_state(kid, action)
+            if e is None:
+                self._err(404, f"unknown key or action: {kid!r} / {action!r}")
+                return
+            self._json(200, {"ok": True, "key": e.dump()})
+            return
 
         if path == "/api/sync-models":
             n = self.catalog.sync()
@@ -3193,13 +3882,6 @@ class Handler(BaseHTTPRequestHandler):
         t_start = time.perf_counter()
         t_after_parse = t_start
 
-        # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
-        # 每个请求独立解析, 不放全局状态 —— 否则并发时 A 的 key 会被 B 用掉。
-        up_key, caller, key_err = self._credentials()
-        if not up_key:
-            self._err(401, key_err, "authentication_error")
-            return
-
         override = body.pop("session_id", None) or body.pop("session", None)
         stream = bool(body.get("stream"))
         model = str(body.get("model") or "")
@@ -3211,6 +3893,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             sig = self.registry.build_sig(body.get("messages"))
             sid, mlen = self.registry.resolve(sig, model)
+
+        # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
+        # 必须放在会话 id 之后 —— 负载均衡模式按会话做粘性映射, 挑 key
+        # 需要 sid。每个请求独立选, 不放全局状态, 否则并发时 A 的 key
+        # 会被 B 用掉。
+        up_key, key_id, caller, key_err, key_entry, key_status = \
+            self._acquire_upstream(sid)
+        if not up_key:
+            self._err(key_status or 401, key_err,
+                      "authentication_error" if key_status == 401 else "no_key_available")
+            return
 
         # 缓存诊断: 与同会话上一轮比对, 找出前缀在哪一条分叉。
         # 只在能看到完整消息时有效 (override 模式没有 sig, 跳过)。
@@ -3239,7 +3932,8 @@ class Handler(BaseHTTPRequestHandler):
         rowid = self.store.begin(rid=rid, model=model, stream=stream, sid=sid,
                                  match_len=mlen, image_count=mod["count"],
                                  audio_count=mod["audio"], video_count=mod["video"],
-                                 modalities=mod["modalities"], caller=caller)
+                                 modalities=mod["modalities"], caller=caller,
+                                 key_id=key_id)
         t0 = time.perf_counter()
         # 我们自己的准备耗时。正常应在个位数毫秒; 如果它涨到几十毫秒,
         # 瓶颈在序列化或 SQLite, 不在上游。
@@ -3250,17 +3944,9 @@ class Handler(BaseHTTPRequestHandler):
                 f"[REQ ] {rid} {model} stream={int(stream)} "
                 f"msgs={len(body.get('messages') or [])} "
                 f"chars={len(raw)} mod={mod['modalities']} "
-                f"sid={sid[:18]} match={mlen} caller={caller} "
+                f"sid={sid[:18]} match={mlen} caller={caller} key={key_id} "
                 f"prep={prep_ms:.1f}ms", level="debug")
 
-        headers = {
-            "Authorization": f"Bearer {up_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json" if stream else "application/json",
-            "Accept-Encoding": "identity",
-            "User-Agent": UA,
-            "x-opencode-session": sid,
-        }
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
 
         # 连接池: 省掉每次 ~370ms 的 TLS 握手。
@@ -3273,49 +3959,79 @@ class Handler(BaseHTTPRequestHandler):
         #   对端是死连接, 请求体根本没送达 -> 安全;
         #   RemoteDisconnected / BadStatusLine 发生在 getresponse 阶段,
         #   请求可能已被接收处理 -> 不重试, 直接报错。
-        conn = None
-        resp = None
+        #
+        # 换 key 重试是另一回事, 也安全: 401/402/403/429 都发生在生成之前,
+        # 上游没有产出 token, 换一个 key 重发不会二次扣费。这是多 key 淘汰
+        # 机制能"无感切换"的前提。
+        max_attempts = 1
+        if key_entry is not None and self.key_pool is not None:
+            max_attempts = self.key_pool.max_attempts()
+        tried = set()
+        conn = resp = None
         last_err = None
-        for attempt in (0, 1):
-            t_acq = time.perf_counter()
-            c = self.pool.acquire()
-            acq_ms = (time.perf_counter() - t_acq) * 1000
-            # 本次拿到的到底是复用的连接还是新建的 —— 累计计数器回答不了
-            # 这个问题, 而"每次都新建"正是 TLS 握手 370ms 的来源。
-            was_reused = getattr(c, "_from_pool", False)
-            sent = False
+        acq_ms = 0.0
+        was_reused = False
+        detail = b"{}"
+        attempt = 0
+        while True:
+            attempt += 1
+            if key_entry is not None:
+                tried.add(key_entry.kid)
+            headers = {
+                "Authorization": f"Bearer {up_key}",
+                "Content-Type": "application/json",
+                "Accept": ("text/event-stream, application/json"
+                           if stream else "application/json"),
+                "Accept-Encoding": "identity",
+                "User-Agent": UA,
+                "x-opencode-session": sid,
+            }
+            resp, conn, acq_ms, was_reused, last_err = \
+                self._send_upstream(payload, headers)
+            if resp is None:
+                break
+            status = resp.status
+            if 200 <= status < 300:
+                # 成功的这一下同时充当"待验证"的转正依据
+                if key_entry is not None and self.key_pool is not None:
+                    self.key_pool.report(key_entry, status)
+                break
+
+            # 非 2xx: 上游错误体通常是 JSON, 读完整个 body 后连接可复用
             try:
-                c.request("POST", self.pool.path, body=payload, headers=headers)
-                sent = True          # 请求已写出, 此后失败一律不重试
-                resp = c.getresponse()
-                conn = c
-                break
-            except (BrokenPipeError, ConnectionResetError,
-                    ConnectionAbortedError) as e:
-                self.pool.release(c, ok=False)
-                last_err = e
-                if sent or attempt == 1:
-                    break
-                continue
-            except (http.client.RemoteDisconnected,
-                    http.client.BadStatusLine) as e:
-                # 请求可能已送达并计费, 重试会二次扣费 -> 不重试
-                self.pool.release(c, ok=False)
-                last_err = e
-                break
-            except urllib.error.HTTPError as e:      # 理论上不会走到, 保底
-                self.pool.release(c, ok=False)
-                last_err = e
-                break
-            except Exception as e:
-                self.pool.release(c, ok=False)
-                last_err = e
-                break
+                detail = resp.read() or b"{}"
+            except Exception:
+                detail = b"{}"
+            self.pool.release(conn, ok=True)
+            conn = None
+            err_txt = _extract_error(detail)
+
+            if key_entry is not None and self.key_pool is not None:
+                state = self.key_pool.report(key_entry, status, err_txt)
+                nxt = None
+                if state and status in (401, 402, 403, 429):
+                    nxt = self.key_pool.pick(sid, exclude=tried)
+                if nxt is not None and attempt < max_attempts:
+                    self._emit(
+                        f"[KEY ] {rid} {key_entry.label}({key_entry.masked()}) "
+                        f"-> {nxt.label} | status={status} {err_txt[:80]}",
+                        level="warn")
+                    up_key, key_id, key_entry = nxt.key, nxt.kid, nxt
+                    # 归属改成真正服务的那一个, 否则面板按 key 过滤时
+                    # 会把这次请求算在被淘汰的 key 头上
+                    self.store.set_key(rowid, key_id)
+                    continue
+
+            self.store.finish(rowid, status=status,
+                              duration_ms=(time.perf_counter() - t0) * 1000,
+                              error=err_txt, key_id=key_id)
+            self._json(status, detail)
+            return
 
         if resp is None:
             self.store.finish(rowid, status=502,
                               duration_ms=(time.perf_counter() - t0) * 1000,
-                              error=str(last_err))
+                              error=str(last_err), key_id=key_id)
             self._err(502, f"upstream unreachable: {last_err}")
             return
 
@@ -3334,19 +4050,6 @@ class Handler(BaseHTTPRequestHandler):
                 f"[UP  ] {rid} status={status} hdr={hdr_ms:.1f}ms "
                 f"acq={acq_ms:.1f}ms conn={'reuse' if was_reused else 'new'}",
                 level="debug")
-
-        # 非 2xx: 上游错误体通常是 JSON, 读完整个 body 后连接可复用
-        if not (200 <= status < 300):
-            try:
-                detail = resp.read() or b"{}"
-            except Exception:
-                detail = b"{}"
-            self.pool.release(conn, ok=True)
-            self.store.finish(rowid, status=status,
-                              duration_ms=(time.perf_counter() - t0) * 1000,
-                              error=_extract_error(detail))
-            self._json(status, detail)
-            return
 
         # -- 非流式 (或上游对 stream 请求回了 JSON) --
         if not stream or "event-stream" not in (ctype or ""):
@@ -3585,8 +4288,14 @@ def main():
     ap.add_argument("--max-sessions", type=int, default=1024)
     ap.add_argument("--no-strip", action="store_true")
     ap.add_argument("--no-sync", action="store_true", help="启动时不拉模型目录")
-    ap.add_argument("--require-key", action="store_true",
-                    help="要求客户端必须自带 API Key (忽略服务端默认 key)")
+    ap.add_argument("--api-keys", action="append", default=None,
+                    metavar="[LABEL=]KEY",
+                    help="服务端上游 key, 可重复; 也可写 label=key 便于在面板区分。"
+                         "配置多个时按 --key-mode 轮换。覆盖 OPENCODE_API_KEYS")
+    ap.add_argument("--key-mode", choices=["serial", "balance"],
+                    default=os.environ.get("OPENCODE_KEY_MODE", "serial"),
+                    help="多 key 使用模式: serial=用完一个换下一个 (默认), "
+                         "balance=按会话粘性分摊到各 key")
     ap.add_argument("--access-key", action="append", default=None,
                     metavar="KEY",
                     help="启用下游访问鉴权, 客户端需带 Authorization: Bearer KEY。"
@@ -3615,16 +4324,17 @@ def main():
     if args.debug:
         args.log_mode = "debug"
 
-    # key 是可选的: 不配也能启动, 此时完全依赖下游自带 key。
-    # 这样同一个代理既能单机自用 (配一个默认 key 省事), 也能给多人共用
-    # (谁的 key 谁负责), 还能接任意 OpenAI 兼容中转。
+    # 上游 key 全部来自服务端: 客户端不自带, 所以不配就真的没有 key 可用。
     key = os.environ.get("OPENCODE_API_KEY", "").strip()
-    if args.require_key:
-        key = ""      # 强制走下游自带 key 分支
+    raw_multi = os.environ.get("OPENCODE_API_KEYS", "")
+    if args.api_keys:
+        raw_multi = "\n".join(args.api_keys)
+
+    key_pool = build_key_pool(raw_multi, key, args.key_mode)
 
     # 下游访问鉴权: 命令行 > 环境变量 > 默认关闭。
     # 默认关闭是为了让升级不改变既有行为; 但绑到非本地地址时应主动开启,
-    # 否则任何能访问端口的人都能用你的默认 key 花你的额度。
+    # 否则任何能访问端口的人都能用你的 key 花你的额度。
     # 必须在下面的提示之前解析 —— 提示文案要依赖它。
     if args.public:
         access_keys = []
@@ -3633,45 +4343,52 @@ def main():
     else:
         access_keys = _parse_key_list(os.environ.get("PROXY_ACCESS_KEYS", ""))
 
-    if not key:
-        print("[proxy] 未配置 OPENCODE_API_KEY: 仅接受下游自带 API Key")
-        if access_keys:
-            print("[proxy]   上游 key 走 X-Upstream-Key 请求头")
-        else:
-            print("[proxy]   客户端需在 Authorization: Bearer <key> 里提供")
+    if not len(key_pool):
+        print("[proxy] !! 未配置上游 key: 所有 /v1 请求都会返回 503")
+        print("[proxy] !! 在 .env 里设置 OPENCODE_API_KEYS (或 OPENCODE_API_KEY)")
+        print("[proxy] !! 客户端不能自带上游 key, 这一步必须由服务端配置")
+    elif len(key_pool) == 1:
+        print("[proxy] 已配置 1 个上游 key")
     else:
-        print("[proxy] 已配置默认 key: 下游未提供 key 时使用它; "
-              "提供了则优先用下游的")
+        mode_desc = ("串行 (用完一个换下一个)"
+                     if key_pool.mode == "serial"
+                     else "负载均衡 (同一会话固定同一个 key)")
+        print("[proxy] 已配置 %d 个上游 key · %s" % (len(key_pool), mode_desc))
 
     loopback = args.host in ("127.0.0.1", "localhost", "::1")
     # 只要不是回环, 就可能有别的机器连进来 —— 包括 0.0.0.0 这种通配绑定。
     exposed = not loopback
     if access_keys:
         print(f"[proxy] 下游访问鉴权: 已开启 ({len(access_keys)} 个口令)")
-        if key:
-            print("[proxy]   客户端 Authorization = 访问口令, "
-                  "上游 key 用 X-Upstream-Key 另给 (不给则用服务端默认)")
-        else:
-            print("[proxy]   客户端 Authorization = 访问口令, "
-                  "上游 key 用 X-Upstream-Key 提供")
+        print("[proxy]   客户端 Authorization = 访问口令; "
+              "上游 key 由服务端池提供, 客户端看不到")
     else:
-        if args.require_key:
-            print("[proxy] 下游访问鉴权: 未开启 (但要求下游自带上游 key)")
-        elif exposed and key:
+        if exposed and len(key_pool):
             print("[proxy] !! 警告: 监听地址是 " + args.host +
                   ", 且未启用下游访问鉴权")
-            print("[proxy] !! 任何能访问此端口的人都会用你的默认 key 花你的额度")
+            print("[proxy] !! 任何能访问此端口的人都会用你的 key 花你的额度")
             print("[proxy] !! 建议加 --access-key <口令> "
                   "或设置 PROXY_ACCESS_KEYS")
             print("[proxy] !! 只想本机用 -> 改回 --host 127.0.0.1")
-        elif not key:
-            print("[proxy] 下游访问鉴权: 未开启")
         else:
             print("[proxy] 下游访问鉴权: 未开启 (仅本机可访问)")
 
     store = Store(args.db)
     store.mark_stale()
-    catalog = ModelCatalog(store, key)
+    # 上次运行判定的 key 状态要恢复, 否则重启会把已知无效的 key 再撞一遍。
+    restored = key_pool.load_state(store.load_key_states())
+    if restored:
+        print(f"[proxy] 已恢复 {restored} 个 key 的状态")
+    # 每个 key 的初始状态在这里打, 而不是在解析配置之后 —— 那时还没读库,
+    # 一个上次被判无效的 key 会显示成"可用", 与真实行为不符。
+    if len(key_pool) > 1 or restored:
+        for k in key_pool.snapshot():
+            print("[proxy]   %-10s %-18s %s"
+                  % (k["label"], k["masked"], k["state_label"]))
+    # 状态一变就落库。回调在 KeyPool 的锁内触发, 这里只做一次整表覆盖写,
+    # key 数量是个位数, 代价可以忽略。
+    key_pool.on_change = lambda: store.save_key_states(key_pool.dump_state())
+    catalog = ModelCatalog(store, key_pool)
     if not args.no_sync:
         n = catalog.sync()
         if n:
@@ -3680,7 +4397,7 @@ def main():
     cls = {"prefix": SessionRegistry, "first-user": FirstUserRegistry,
            "off": OffRegistry}[args.session_mode]
 
-    Handler.api_key = key
+    Handler.key_pool = key_pool
     Handler.access_keys = access_keys
     # --log-mode debug 也要打开逐阶段耗时输出, 不能只看 --debug。
     Handler.debug = (args.log_mode == "debug")
@@ -3772,6 +4489,9 @@ def main():
         f"[proxy] 面板     {shown}/",
         f"[proxy] 数据库   {args.db}",
         f"[proxy] 会话     mode={args.session_mode} max={args.max_sessions}",
+        (f"[proxy] 上游key  n={len(key_pool)} mode={key_pool.mode} "
+         f"available={sum(1 for k in key_pool.snapshot() if k['available'])}"
+         if len(key_pool) else "[proxy] 上游key  n=0 (未配置, /v1 将返回 503)"),
         f"[proxy] 模型地址 {shown}/v1/chat/completions",
         f"[proxy] 日志     {args.log_mode} -> {log_desc}",
         f"[proxy] 缓存诊断 已开启"

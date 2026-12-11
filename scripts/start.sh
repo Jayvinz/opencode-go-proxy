@@ -4,8 +4,8 @@
 #  用法:
 #    ./scripts/start.sh
 #
-#  首次使用先设置 API Key:
-#    export OPENCODE_API_KEY=oc_sk_xxx
+#  首次使用先设置上游 API Key:
+#     export OPENCODE_API_KEYS=oc_sk_xxx   (或 OPENCODE_API_KEY=oc_sk_xxx)
 #  或写进项目根目录的 .env 文件 (已默认为 git 忽略)
 # ============================================================
 set -eu
@@ -38,18 +38,15 @@ if [ -z "$PY" ]; then
     exit 1
 fi
 
-# OPENCODE_API_KEY 是可选的: 不配也能跑, 此时完全依赖下游自带 key。
-if [ -z "${OPENCODE_API_KEY:-}" ]; then
-    echo "[info] 未设置 OPENCODE_API_KEY, 仅接受下游自带 Key"
-    if [ -n "${PROXY_ACCESS_KEYS:-}" ]; then
-        echo "[info]   上游 key 走 X-Upstream-Key 请求头"
-    else
-        echo "[info]   客户端需发送 Authorization: Bearer <key>"
-    fi
+# 上游 key 只在服务端 (客户端不能自带)。没配也能启动, 但每个 /v1 请求都会 503。
+if [ -z "${OPENCODE_API_KEY:-}" ] && [ -z "${OPENCODE_API_KEYS:-}" ]; then
+    echo "[info] 未设置 OPENCODE_API_KEYS / OPENCODE_API_KEY"
+    echo "[info]   /v1 请求会返回 503, 请先在 .env 里配置上游 key"
 fi
 
-# 配了默认 key 又对外开放时, 提醒一句 —— 否则等于把自己的额度送给整个网段。
-if [ -n "${OPENCODE_API_KEY:-}" ] && [ -z "${PROXY_ACCESS_KEYS:-}" ]; then
+# 配了上游 key 又对外开放时, 提醒一句 —— 否则等于把自己的额度送给整个网段。
+if { [ -n "${OPENCODE_API_KEY:-}" ] || [ -n "${OPENCODE_API_KEYS:-}" ]; } \
+   && [ -z "${PROXY_ACCESS_KEYS:-}" ]; then
     echo "[info] 提示: 未启用下游访问鉴权 (PROXY_ACCESS_KEYS)"
     echo "[info]   仅本机使用没问题; 若要对外开放, 建议设置 PROXY_ACCESS_KEYS"
 fi
