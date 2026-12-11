@@ -47,7 +47,8 @@ jobs:
             scripts/ci_access_key.py scripts/ci_autostart.py \
             scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
             scripts/ci_port_busy.py scripts/ci_money_format.py \
-            scripts/ci_cache_diag.py scripts/ci_speed_metric.py
+            scripts/ci_cache_diag.py scripts/ci_key_pool.py \
+            scripts/ci_speed_metric.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -106,6 +107,15 @@ jobs:
       - name: Downstream access-key gating
         shell: bash
         run: python scripts/ci_access_key.py
+
+      # Multi-key pool: serial order, session-sticky balancing, eviction by
+      # upstream verdict (402/429/401 vs 5xx), persistence across restarts,
+      # and per-key filtering. The eviction paths only trigger on rare
+      # upstream states, so they are far more likely to be changed wrongly
+      # than to be caught by hand.
+      - name: Upstream key pool
+        shell: bash
+        run: python scripts/ci_key_pool.py
 
       # Log level split, rotation caps, and line atomicity under concurrency.
       # A rotation bug only shows up after days of uptime, which is exactly

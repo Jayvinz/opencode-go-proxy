@@ -34,8 +34,8 @@ OpenCode Go 便宜，但大多数客户端只会说 OpenAI 那套协议。这个
 
 在 OpenCode 创建一个 API Key，形如 `oc_sk_...`。
 
-**也可以不配** —— 见下面的 [API Key 是可选的](#api-key-是可选的)。代理能在
-服务端完全不配 key 的情况下运行，每个客户端自己带。
+上游 key **只在服务端**，客户端永远不自带。一个 key 就能跑起来；
+要多个号轮换见[多个上游 Key](#多个上游-key)。
 
 ### 2. 配置
 
@@ -44,7 +44,7 @@ git clone https://github.com/Jayvinz/opencode-go-proxy.git
 cd opencode-go-proxy
 
 cp .env.example .env      # Windows 用 copy .env.example .env
-# 然后编辑 .env，填入 OPENCODE_API_KEY（可选，见下）
+# 然后编辑 .env，填入 OPENCODE_API_KEY（或 OPENCODE_API_KEYS）
 ```
 
 ### 3. 启动
@@ -84,13 +84,15 @@ python3 proxy.py --port 45104 --log-file cache.log
 ```bash
 curl http://127.0.0.1:45104/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer oc_sk_your_key" \
+  -H "Authorization: Bearer unused" \
   -d '{"model":"deepseek-v4.1-flash",
        "messages":[{"role":"user","content":"你好"}],
        "stream":true}'
 ```
 
-只有当服务端没配默认 key 时，才需要这个 `Authorization` 头。见下节。
+`Authorization` 里放的是**访问口令**，而且只有在你开了鉴权时才需要 ——
+那种情况下把 `unused` 换成口令。上游 key 从不经客户端传递，见
+[上游 key 放在哪里](#上游-key-放在哪里)。
 
 ### 5. 可选：开机自启
 
@@ -140,34 +142,35 @@ python scripts/autostart.py install --port 45104 --host 127.0.0.1
 
 ---
 
-## API Key 是可选的
+## 上游 key 放在哪里
 
-这是整个设计里最灵活的一块，一条规则覆盖四种用法：
-**下游自带的 key 优先。**
+上游 key **只在服务端**。代理从不接受客户端自带的 key：`X-Upstream-Key`
+这类头一律忽略，`Authorization` 在任何模式下都不是上游 key。
 
-| 模式 | 服务端 key | 客户端 key | 行为 |
-|---|---|---|---|
-| 单机自用 | 配了 | 随便填 | 用服务端的，客户端零配置 |
-| 多人共用网关 | **不配** | 各人自己的 | 谁用谁付费 |
-| 挂在另一个中转后面 | 配或不配 | 那个中转的 key | key 由那层服务定义，这里只负责透传 |
-| 混合 | 配了 | 部分客户端带 | 带了的用自己的，没带的回落到服务端 |
+为什么这么死板 —— 一旦允许客户端带 key，`Authorization` 在不同配置下就有了
+两种含义，失败方式都很难看：访问口令被转发到上游（泄露），或者多 key 池
+悄悄没被用上。一个含义比那点灵活性值钱。
 
-每个请求的解析顺序：
+顺序固定：
 
-1. 客户端 `Authorization: Bearer <key>`，非空且不是常见占位符
-   （`unused`、`none`、`dummy`、`sk-xxx` 等）
-2. 否则用服务端的 `OPENCODE_API_KEY`
-3. 否则返回 `401`，并说清原因
+1. 每个请求都由服务端池里的 key 服务（`OPENCODE_API_KEYS`，或单个
+   `OPENCODE_API_KEY` —— 见[多个上游 Key](#多个上游-key)）。
+2. 池子空着就返回 `503` 并说明原因。这是服务端没配置，不是客户端的问题，
+   状态码也如实体现这一点。
+3. 如果开了访问鉴权，先要过口令这一关；错误或缺失返回 `401`。
 
-**这里从不校验 key 的格式。** 上游可能是任意 OpenAI 兼容服务 —— 自建网关、
-第三方中转、公司内部代理 —— key 长什么样由**那个服务**决定，在这里判断
-只会产生假阴性。key 不对就是上游返回 `401`，代理如实透传，你看到的是
-上游的原话。
+**这里从不校验 key 的格式。** 上游可能是任意 OpenAI 兼容服务，key 长什么样
+由**那个服务**决定，在这里判断只会产生假阴性。key 不对就是上游返回 `401`，
+代理如实透传，你看到的是上游的原话。
+
+> **升级提示**：以前在客户端里填过上游 `oc_sk_...`（或发过 `X-Upstream-Key`）
+> 的，那些值现在会被忽略而不是被使用。请把 key 挪到 `.env`。池子空着时返回
+> `503`，不会再有"看起来正常但请求全挂"的中间状态。
 
 ### 按调用方分账
 
-key 会被哈希成短的 caller 标识（**不存明文**），几个人共用一个代理时，
-能看清谁用了多少：
+开启访问鉴权后，客户端发来的口令会被哈希成短的 caller 标识（**不存明文**），
+几个人共用一个代理时仍能看清谁用了多少；没开鉴权时所有人都记成 `default`。
 
 ```bash
 curl http://127.0.0.1:45104/api/callers?hours=24
@@ -179,27 +182,12 @@ curl http://127.0.0.1:45104/api/callers?hours=24
   "sessions": 7, "models": 2, "last_ts": 1765365000.2}]
 ```
 
-`caller` 就是 `sha256(key)[:8]`，明文 key 不会落到数据库里。
+`caller` 就是 `sha256(口令)[:8]`，明文不会落到数据库里。
 
-### 强制只接受下游自带 key
+### 给代理本身加访问鉴权
 
-如果你把这个代理开放给别人用，又不想自己的 key 悄悄替他们付钱：
-
-```bash
-python3 proxy.py --require-key
-```
-
-这样即使服务端配了 key，没带 key 的请求也会一律 `401`。
-机器是多人的、或者端口别人能访问时，建议开这个。
-
-### 可选：给代理本身加访问鉴权
-
-`--require-key` 解决的是"谁付钱"，**不是**"谁能进来"。
-一旦服务端自己配了 key，这两件事就是两个问题。
-
-如果 `OPENCODE_API_KEY` 配了值，而监听地址又不是 localhost
-（`--host 0.0.0.0`），那么**任何能访问这个端口的人都在花你的额度** ——
-代理前面没有任何鉴权。这时把访问开关打开：
+现在每个请求花的都是**你的**额度，所以任何能连上端口的人都在花你的钱。
+绑到 127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
 
 ```bash
 python3 proxy.py --access-key my-secret-token
@@ -209,31 +197,11 @@ PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 
 之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。
 支持多个口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。
-口令错误或缺失返回 `401`，并在消息里说明原因。
+口令错误或缺失返回 `401`，并在消息里说明原因。每个口令各有自己的 caller，
+这正是分账能成立的前提。
 
-**开启鉴权后，`Authorization` 的含义就变了。** 这是唯一需要记牢的一点：
-
-| | 未开启鉴权（默认） | 已开启鉴权 |
-|---|---|---|
-| `Authorization` | 上游 API Key | **访问口令** |
-| `X-Upstream-Key` | — | 上游 API Key（可选） |
-| 实际使用的上游 key | 下游的，否则服务端的 | `X-Upstream-Key`，否则服务端的 |
-
-两者刻意分开。如果开启鉴权后还把 `Authorization` 当上游 key 用，
-代理就会把你的访问口令转发给第三方，真实请求也会以一个莫名其妙的
-`401` 失败。开启鉴权时，口令只在本机比对，绝不出网。
-
-这也让"要求鉴权"和"下游自带 key"能同时成立：
-
-```bash
-# 代理端：开启鉴权，不配服务端 key
-python3 proxy.py --access-key team-secret
-
-# 客户端：口令 + 自己的上游 key
-curl -H "Authorization: Bearer team-secret" \
-     -H "X-Upstream-Key: oc_sk_client_own" \
-     http://127.0.0.1:45104/v1/chat/completions
-```
+口令只在本机用 `hmac.compare_digest` 比对，**绝不会被转发给上游**。
+这也正是它不能兼作上游 key 的原因：一个头有两个含义，迟早会被发错地方。
 
 哪些入口受保护：
 
@@ -251,7 +219,8 @@ curl -H "Authorization: Bearer team-secret" \
 `--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env`
 可以给需要鉴权的部署带口令，同时你本地不开。
 
-默认是关闭的，升级不改变既有行为。
+默认是关闭的 —— 对本地工具来说是对的，也保证升级不改变既有行为。
+绑到非回环地址又没开它时，启动横幅会用四行把这个风险说明白。
 
 ### 端口与监听地址
 
@@ -336,6 +305,68 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也�
 
 ---
 
+## 多个上游 Key
+
+一个 key 够用，直到它在中途被用完。代理可以同时持有多个 key，按两种策略轮换
+（`--key-mode` / `OPENCODE_KEY_MODE`）：
+
+| 模式 | 行为 | 适合 |
+|---|---|---|
+| `serial`（默认） | 永远先用配置里的第一个，用尽才换下一个 | 每个号有月度额度，想一个一个烧完 |
+| `balance` | 按**会话 id** 哈希固定到某个 key（rendezvous 哈希） | 想用多个号叠吞吐，又不想伤缓存 |
+
+`balance` 故意不是轮询。上游是**前缀缓存**，一个会话中途换 key 等于换掉整段
+前缀，那一轮费用会涨 5–25 倍。rendezvous 哈希让会话固定在一个 key 上；某个 key
+掉线时，只有原本落在它上面的会话会迁移，其他会话原地不动。
+
+在 `.env` 里配置（逗号或换行分隔，`label=key` 里的 label 可省）：
+
+```bash
+OPENCODE_API_KEYS=main=oc_sk_aaaa, backup=oc_sk_bbbb
+OPENCODE_KEY_MODE=serial
+```
+
+label 就是面板上显示的名字。key 本身可能带 `=`（base64 补齐），所以
+`label=key` 的切分很保守 —— 只有"前缀像标签、后半段足够长、且后半段不以 `=`
+开头"时才当分隔符；其余情况整串都是 key，`oc_sk_abc==` 不会被切坏。
+
+也可以在命令行上给，可重复：
+
+```bash
+python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb
+```
+
+原有的 `OPENCODE_API_KEY` 仍然有效，会被当成"只有一个 key 的池"，老配置不受影响。
+
+### 淘汰由上游判决，不靠猜
+
+| 上游返回 | 状态 | 处理 |
+|---|---|---|
+| `402`，或错误体里提到 quota / balance / credit 的 `429` | `exhausted` 额度耗尽 | 长冷却：15 分钟起，逐次翻倍到 6 小时 |
+| 不含上述字样的 `429` | `cooling` 限流冷却 | 短冷却：20 秒起，逐次翻倍到 10 分钟 |
+| `401`，或不含额度字样的 `403` | `invalid` 无效 | 冷却 6 小时 |
+| 其他（`5xx`、超时、断连） | 不变 | 是上游出问题了，不是 key 的问题 |
+
+冷却到期的 key 不会立刻被当成健康：它会进入**待验证**，只放行一次试探请求，
+成功才转回 `active`，再失败就换更长的冷却。状态会持久化进 `metrics.db`，
+重启不会把一个已被上游拒绝的 key 重新复活。
+
+请求撞到失效的 key 时，会在**同一次请求内**换下一个 key 重试。这里安全的原因
+是 `401/402/403/429` 都发生在生成之前，上游没有产出 token，不会二次计费。
+换 key 的次数有上限（3 次），全挂的池子快速失败，而不是把上游打满。
+
+所有 key 都不可用时返回 `503`，并把每个 key 的状态和剩余冷却写在错误里。
+一个 key 都没配时也是同样的 `503` —— 代理照常启动、面板可用，但 `/v1`
+会老实承认自己没有可花的额度。
+
+### 面板上
+
+新增的 **上游 Key** 表列出每个 key 的掩码、状态、冷却倒计时、请求/token/额度
+用量、最近使用时间与最近错误，并带启用/停用按钮。请求明细多了一列 `Key`，
+工具栏的筛选（以及 CSV 导出）可以只看某个 key。
+
+---
+
 ## 客户端配置
 
 <details>
@@ -347,7 +378,7 @@ PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也�
 |---|---|
 | 提供商 | 自定义 / Custom |
 | 接口地址 | `http://127.0.0.1:45104/v1/chat/completions` |
-| API Key | 你的 `oc_sk_...` |
+| API Key | 开了访问鉴权就填口令；没开随便填（如 `unused`） |
 | 模型名称 | 代理支持的任意 id，如 `deepseek-v4.1-flash` |
 | **自定义协议** | **必须开启** |
 | 工具调用 | 开 |
@@ -389,6 +420,8 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 代理运行时打开 <http://127.0.0.1:45104/>。
 
 - 按模型统计 token 与费用，时间窗口可选
+- 上游 Key 表：状态、冷却倒计时、逐 key 用量、启用/停用
+- 请求明细可按模型、状态**和上游 key**筛选
 - 今日 / 本月累计卡，带环比（对比昨日、上月）与月度进度条
 - token 数量自适应单位：不足 1000 显示个数，之后按 K / M / B / T 缩位，悬停可看精确值
 - 逐请求明细：首字延迟、总耗时、吞吐、缓存命中率、状态码
@@ -409,13 +442,15 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `GET /` | 看板 |
 | `GET /health` | 存活探针，不打上游 |
 | `GET /api/summary?hours=24` | 汇总 |
-| `GET /api/requests?limit=200` | 请求明细 |
+| `GET /api/requests?limit=200&model=&status=&key=` | 请求明细，可按单个 key 过滤 |
+| `GET /api/keys?hours=24` | 上游 key 状态与用量 |
+| `POST /api/keys` | `{"kid": "...", "action": "enable"\|"disable"}` |
 | `GET /api/models` | 模型目录 |
 | `GET /api/breakdown?hours=24` | 逐模型聚合 |
 | `GET /api/periods?model=` | 时间分桶 |
 | `GET /api/cache-report` | 缓存诊断汇总 |
 | `GET /api/callers?hours=24` | 按调用方分账 |
-| `GET /api/export.csv?hours=24` | CSV 导出 |
+| `GET /api/export.csv?hours=24&key=` | CSV 导出 |
 | `POST /v1/chat/completions` | 代理主入口 |
 | `GET /v1/models` | 透传模型列表 |
 
@@ -559,7 +594,10 @@ python proxy.py [选项]
   --max-sessions N      指纹环大小                (默认 1024)
   --no-strip            指纹中不归一化易变文本
   --no-sync             启动时不拉模型目录
-  --require-key         只接受下游自带 key, 忽略服务端默认 key
+  --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY"
+                        (覆盖 OPENCODE_API_KEYS)
+  --key-mode MODE       serial | balance        (默认 serial,
+                                                  环境变量 OPENCODE_KEY_MODE)
   --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
   --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
   --log-mode MODE       prod | debug            (默认 prod)
@@ -568,9 +606,11 @@ python proxy.py [选项]
   --debug               等同 --log-mode debug
 ```
 
-环境变量：`OPENCODE_API_KEY`（**可选**）、`PROXY_ACCESS_KEYS`（可选）、
+环境变量：`OPENCODE_API_KEY`（单 key）、`OPENCODE_API_KEYS`（多 key 列表）、
+`OPENCODE_KEY_MODE`（`serial` / `balance`）、`PROXY_ACCESS_KEYS`（可选）、
 `PORT`、`METRICS_DB`、`PROXY_LOG`、`OPENCODE_UPSTREAM`、
-`OPENCODE_UPSTREAM_MODELS`。
+`OPENCODE_UPSTREAM_MODELS`。至少配一个上游 key，否则 `/v1` 不可用 ——
+客户端不能自带。
 
 ---
 
@@ -624,13 +664,14 @@ python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
 
 ### CI 跑的那几个脚本，本地也能跑
 
-CI 在 Linux / macOS / Windows 上跑下面四个脚本。
+CI 在 Linux / macOS / Windows 上跑下面这几个脚本。
 你也可以直接跑 —— 都不需要 key，也不联网：
 
 ```bash
 python scripts/ci_stdlib_only.py          # 全项目不引入任何第三方库
 python scripts/ci_e2e_cache.py            # 自己拉起两个 mock，断言缓存复用
 python scripts/ci_access_key.py           # 访问鉴权的组合矩阵
+python scripts/ci_key_pool.py             # 多 key 选择 / 淘汰 / 持久化 / 过滤
 python scripts/ci_autostart.py            # 自启定义文件的生成
 PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 ```
@@ -638,9 +679,14 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 `ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，
 结束时无条件清理进程。第二轮没拿到 cached token 就以非零码退出。
 
-`ci_access_key.py` 覆盖鉴权矩阵：未开启（旧行为）、开启且有服务端 key、
-开启且无服务端 key、`PROXY_ACCESS_KEYS` 配多个口令、`--public` 覆盖它，
-以及哪些入口受保护。它同时断言访问口令绝不会被当成上游 key。
+`ci_access_key.py` 覆盖鉴权矩阵：未开启（`Authorization` 被忽略）、开启且有/无
+服务端 key、`PROXY_ACCESS_KEYS` 配多个口令、`--public` 覆盖它，以及哪些入口受
+保护。它的 mock 上游会记录收到的 `Authorization`，因此能直接断言出网的是池里的
+key —— 既不是访问口令，也不是客户端发来的任何东西。
+
+`ci_key_pool.py` 覆盖多 key 的判定口径：`label=key` 的解析边界（base64 结尾的
+`=` 不能被当分隔符）、串行顺序与淘汰后切换、负载均衡的会话粘性与淘汰后的迁移、
+402/429/401 同 5xx 的区别对待、状态落库后重启恢复，以及按 key 过滤与 CSV。
 
 > Python 3.8 支持不是写着好看的。`dict[str, int]` 这类注解在 3.8 上会在
 > **定义函数时**就抛 `TypeError`，所以用到它们的文件都带了
@@ -652,14 +698,16 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 
 ## 安全说明
 
-- **API Key 只留在本地。** 从请求头或环境变量读取，除了发给上游，
-  不会发往任何其它地方。
-- **key 从不落库。** 只有 `sha256(key)[:8]` 进数据库，用来按调用方分组。
-  即使 `metrics.db` 泄露也不含凭据。
+- **上游 key 只留在服务端。** 从环境变量（`.env`）读取，除了发给上游，
+  不会发往任何其它地方。客户端不能自带 key，客户端发来的任何东西都不会被
+  当作上游 key 转发出去。
+- **key 从不落库。** 只有 `sha256(key)[:8]` 进数据库，用来按调用方分组、
+  以及标记 key 池里的状态。即使 `metrics.db` 泄露也不含凭据 —— 面板上看到的
+  只是掩码（`oc_sk_…a1b2`）。
 - **`.env` 已被 git 忽略**，`*.db`、`*.log` 同理，请不要提交。
 - **默认只绑 `127.0.0.1`**，同网段的机器访问不到。如果把 `--host` 改成
   `0.0.0.0`，等于公开了一个花你钱的接口 —— 请先把 `--access-key`
-  （或 `PROXY_ACCESS_KEYS`）设上。当"配了服务端 key + 监听地址不是回环 +
+  （或 `PROXY_ACCESS_KEYS`）设上。当"配了上游 key + 监听地址不是回环 +
   未开启鉴权"三者同时成立时，代理会在启动时明确告警。
 - **访问鉴权默认关闭。** 对本地工具来说这是刻意的，也保证了升级不改行为。
   开启后口令只在本机用 `hmac.compare_digest` 比对，绝不会转发给上游。
@@ -703,6 +751,7 @@ PYTHONIOENCODING=gbk python scripts/ci_gbk_stdout.py   # Windows 专用回归
 | 零依赖 | 全项目没有任何第三方 import |
 | 缓存复用 | 同一请求发两次，第二次必须报告 cached token |
 | 访问鉴权 | 开/关矩阵，并断言口令绝不会被发往上游 |
+| key 池 | 串行顺序、会话粘性均衡、淘汰判定、重启恢复、按 key 过滤 |
 | GBK 控制台 | 无法编码的输出不会让进程崩溃 |
 
 **刻意没有配 macOS runner。** 托管 macOS 按 10 倍计费，而且队列经常分配不到

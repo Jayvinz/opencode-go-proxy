@@ -136,7 +136,7 @@ def systemd_unit(args):
     cmd = build_args(args)
     exec_start = " ".join(_shquote(c) for c in cmd)
     env = load_env()
-    # Only non-secret settings go in the unit. OPENCODE_API_KEY and
+    # Only non-secret settings go in the unit. OPENCODE_API_KEY(S) and
     # PROXY_ACCESS_KEYS are read from .env at run time instead, because
     # systemd units are world-readable by default.
     env_lines = []
