@@ -17,6 +17,26 @@ import os
 import sys
 import tempfile
 
+
+def _safe_stdout():
+    """控制台编码兜底。
+
+    Windows 的 CI 把 stdout 接到管道, 编码是 cp1252/cp936, 而这里的 check
+    名字带中文 —— 不加这一步, 第一个 check 就抛 UnicodeEncodeError,
+    而失败信息里只会出现一坨 charmap 报错, 看不出是测试用例本身的事。
+    其他 ci_*.py 用的是同一套办法。
+    """
+    for name in ("stdout", "stderr"):
+        s = getattr(sys, name, None)
+        if s is not None:
+            try:
+                s.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+_safe_stdout()
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import proxy  # noqa: E402
