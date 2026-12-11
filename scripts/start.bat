@@ -4,9 +4,9 @@ REM  opencode-go-proxy 一键启动 (Windows)
 REM
 REM  用法: 双击本文件, 或在命令行执行 scripts\start.bat
 REM
-REM  首次使用先设置 API Key:
-REM    在项目根目录创建 .env, 内容为:
-REM      OPENCODE_API_KEY=oc_sk_xxxxx
+REM  首次使用先在项目根目录创建 .env, 内容为:
+REM      OPENCODE_API_KEYS=main=oc_sk_xxxxx
+REM    (单个 key 也可以用 OPENCODE_API_KEY=oc_sk_xxxxx)
 REM ============================================================
 setlocal enabledelayedexpansion
 cd /d "%~dp0.."
@@ -24,19 +24,15 @@ if exist ".env" (
     )
 )
 
-REM OPENCODE_API_KEY 是可选的: 不配也能跑, 此时完全依赖下游自带 key
-if "%OPENCODE_API_KEY%"=="" (
-    echo [info] 未设置 OPENCODE_API_KEY, 仅接受下游自带 Key
-    if "%PROXY_ACCESS_KEYS%"=="" (
-        echo [info]   客户端需发送 Authorization: Bearer ^<key^>
-    ) else (
-        echo [info]   上游 key 走 X-Upstream-Key 请求头
-    )
+REM 上游 key 只在服务端 (客户端不能自带)。没配也能启动, 但每个 /v1 请求都会 503。
+if "%OPENCODE_API_KEY%%OPENCODE_API_KEYS%"=="" (
+    echo [info] 未设置 OPENCODE_API_KEYS / OPENCODE_API_KEY
+    echo [info]   /v1 请求会返回 503, 请先在 .env 里配置上游 key
     echo.
 )
 
-REM 配了默认 key 又对外开放时提醒一句, 否则等于把额度送给整个网段
-if not "%OPENCODE_API_KEY%"=="" if "%PROXY_ACCESS_KEYS%"=="" (
+REM 配了上游 key 又对外开放时提醒一句, 否则等于把额度送给整个网段
+if not "%OPENCODE_API_KEY%%OPENCODE_API_KEYS%"=="" if "%PROXY_ACCESS_KEYS%"=="" (
     echo [info] 提示: 未启用下游访问鉴权 ^(PROXY_ACCESS_KEYS^)
     echo [info]   仅本机使用没问题; 若要对外开放, 建议设置 PROXY_ACCESS_KEYS
     echo.
