@@ -47,7 +47,7 @@ jobs:
             scripts/ci_access_key.py scripts/ci_autostart.py \
             scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
             scripts/ci_port_busy.py scripts/ci_money_format.py \
-            scripts/ci_cache_diag.py
+            scripts/ci_cache_diag.py scripts/ci_speed_metric.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -148,6 +148,18 @@ jobs:
       - name: Cache diagnostic must not cry wolf
         shell: bash
         run: python scripts/ci_cache_diag.py
+
+      # The panel prints one "速度 t/s" per row, and for a while that meant
+      # decode-only: output / (total - first token). On a workload where the
+      # first token takes 48% of the wall clock (measured: 5967ms of 12493ms)
+      # that number reads about twice as fast as what the user actually waits
+      # for. Two named metrics now, and the row sets behind both must match --
+      # the old numerator took every output token while the denominator only
+      # counted rows that had a generation time, so requests with tokens but
+      # no measurable time silently inflated the average.
+      - name: Throughput metrics keep their definitions
+        shell: bash
+        run: python scripts/ci_speed_metric.py
 
       # Generates (but does not register) the systemd unit / launchd plist /
       # Windows launcher, so a quoting or XML bug fails here rather than on a

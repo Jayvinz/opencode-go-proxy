@@ -420,6 +420,14 @@ Open <http://127.0.0.1:45104/> while the proxy runs.
 - Today / this-month cards with period-over-period deltas and a month progress bar
 - Self-scaling token units: plain counts below 1000, then K / M / B / T; hover for the exact number
 - Per-request table: TTFT, duration, throughput, cache hit rate, status
+- **Two throughput figures, never mixed**: the headline number is
+  *decode-only* (output tokens ÷ generation time, first-token wait excluded),
+  because comparing upstreams and relays needs the model's emission rate
+  without the first-token wait folded in. *End-to-end* (output ÷ total
+  duration, first-token wait included) sits in the sub-line and in the hover
+  value of both tables. On measured traffic the first token ate 48% of the
+  wall clock and the two figures differed by 1.9x, which is why the columns are
+  labelled "解码 t/s" rather than a bare "speed"
 - Concurrency gauge for in-flight streams
 - CSV export (`/api/export.csv`) — opens correctly in Excel, including Chinese text
 - Model catalog synced from upstream at startup
