@@ -189,6 +189,15 @@ countdown, request / token / allowance totals, last used time and last error,
 with enable/disable buttons. The request table gains a `Key` column, and the
 toolbar filter narrows records — and the CSV export — to a single key.
 
+Each row of the request table also ends with a **copy button**. One click puts
+that request's essentials on the clipboard — timestamp, session id, prompt and
+cached tokens, hit rate, cost, latency, error text, plus a `grep` command that
+lands on the matching line in `cache.log` — ready to paste into an agent when
+you want to know why that turn missed the cache. Copying prefers the async
+clipboard API and falls back to the legacy one when the dashboard is served
+over plain `http://` on a LAN address, so no HTTPS and no extra permission is
+required.
+
 ---
 
 ---

@@ -2707,31 +2707,6 @@ class Store:
             "sessions": r["sessions"] or 0,
         } for r in rs]
 
-
-        where, params = [], []
-        if model:
-            where.append("model = ?")
-            params.append(model)
-        if status == "err":
-            where.append("(status IS NULL OR status NOT BETWEEN 200 AND 299)")
-        elif status == "ok":
-            where.append("status BETWEEN 200 AND 299")
-        sql = "SELECT * FROM requests"
-        if where:
-            sql += " WHERE " + " AND ".join(where)
-        sql += " ORDER BY id DESC LIMIT ?"
-        params.append(max(1, min(2000, limit)))
-        self.flush()
-        rs = self._reader().execute(sql, params).fetchall()
-        out = []
-        for r in rs:
-            d = dict(r)
-            d["time"] = time.strftime("%H:%M:%S", time.localtime(d["ts"]))
-            p = d.get("prompt_tokens") or 0
-            d["cache_rate"] = ((d.get("cached_tokens") or 0) / p) if p else 0.0
-            out.append(d)
-        return out
-
     def requests(self, limit: int = 200, model: str = "",
                  status: str = "", key_id: str = "") -> list:
         """最近的逐请求明细, 面板表格用。
@@ -2766,6 +2741,10 @@ class Store:
         for r in rs:
             d = dict(r)
             d["time"] = time.strftime("%H:%M:%S", time.localtime(d["ts"]))
+            # 面板的"复制排查信息"按钮要把时间粘进 cache.log 里 grep, 而日志行的
+            # 时间列是 %m-%d %H:%M:%S (不带年份)。这里直接按同一格式下发, 免得
+            # 前端用浏览器时区去拼 —— 面板可能从别的时区的机器上打开。
+            d["stamp"] = time.strftime("%m-%d %H:%M:%S", time.localtime(d["ts"]))
             p = d.get("prompt_tokens") or 0
             d["cache_rate"] = ((d.get("cached_tokens") or 0) / p) if p else 0.0
             # 端到端 = 输出 / 总耗时。与 speed_tps(纯解码) 并列下发, 由面板
@@ -3107,6 +3086,18 @@ tbody tr:hover td{background:#151b26}
 .bar{display:inline-block;vertical-align:middle;width:52px;height:4px;margin-right:6px;
   border-radius:2px;background:var(--line);overflow:hidden}
 .bar i{display:block;height:100%;background:var(--ok)}
+/* 明细行尾的复制按钮: 常驻但很淡, 悬停才提亮 —— 200 行里放一列高对比图标,
+   注意力会从数字上被抢走; 而完全不显示又会让人以为没这功能。 */
+td.act{width:34px;padding:2px 8px 2px 4px;text-align:center}
+.cpbtn{display:inline-flex;align-items:center;justify-content:center;
+  width:22px;height:22px;padding:0;border:1px solid transparent;border-radius:6px;
+  background:none;color:var(--faint);cursor:pointer;vertical-align:middle;
+  transition:color .16s,border-color .16s,background-color .16s}
+.cpbtn svg{width:12px;height:12px;display:block}
+tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
+.cpbtn:hover{color:var(--accent);border-color:#2b4a73;background:#16243a}
+.cpbtn:active{background:#1b2c46}
+.cpbtn.done{color:var(--ok);border-color:#2a5d47;background:#12261d}
 .empty{padding:28px 0;text-align:center;color:var(--faint);font:12.5px var(--sans)}
 .flash td{animation:flash .7s ease-out}
 @keyframes flash{from{background-color:#15311f}to{background-color:transparent}}
@@ -3288,8 +3279,9 @@ tbody tr:hover td{background:#151b26}
         <th scope="col">命中率</th><th scope="col">输入</th><th scope="col">推理</th>
         <th class="g" scope="col">额度$</th>
         <th class="g" scope="col">模态</th><th class="l" scope="col">会话/匹配</th>
+        <th scope="col"><span class="sr-only">复制排查信息</span></th>
       </tr></thead>
-      <tbody id="rows"><tr><td colspan="16" class="empty">等待请求…</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="17" class="empty">等待请求…</td></tr></tbody>
     </table>
   </div>
 </section>
@@ -3380,6 +3372,101 @@ const money = v => {
 const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 const ARROW = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M6 9.4V2.6M2.9 5.7 6 2.6l3.1 3.1" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+/* ---------------- 明细行的复制按钮 ---------------- */
+// 用途: 把一条请求的关键信息整理成一段能直接粘给 agent 的文字, 让它去查
+// 这次为什么没命中缓存。所以内容按"agent 缺什么"来选, 不是把整行照搬:
+//   · 会话 sid + 日志里实际打出来的 16 位前缀 -> 能在 cache.log 里定位到结论行
+//   · 时间用 %m-%d %H:%M:%S, 与日志行的时间列逐字一致 (见 requests() 的 stamp)
+//   · prompt / cached / 命中率 -> 与日志行的数字对得上
+//   · 成本、耗时 -> 判断这次值不值得追
+const ICON_COPY = '<svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="5.6" height="5.6" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M4.6 9.5h4.2a1.2 1.2 0 0 0 1.2-1.2V4.6" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/></svg>';
+const ICON_OK = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.3 4.9 8.6l4.5-5.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// rid -> 复制成功的时刻。表格每秒整块重绘, 按钮节点会被换掉, 所以"已复制"
+// 不能只写在 class 上, 要留在数据里, 由下一轮重绘重新贴上去。
+const copiedAt = {};
+let rowById = new Map();
+let pressAt = 0;   // 鼠标按在明细表上的时刻, 用来压住那一秒的重绘
+
+function rowText(x){
+  const n = v => Number(v) || 0;
+  const prompt = n(x.prompt_tokens), cached = n(x.cached_tokens);
+  const rate = prompt ? cached / prompt * 100 : 0;
+  const proto = x.protocol === 'responses' ? 'responses'
+              : x.protocol === 'messages' ? 'messages' : 'chat';
+  const stamp = x.stamp || '';
+  const out = [];
+  out.push(`[opencode-go-proxy] 缓存排查 ${stamp} · rid=${x.rid}`);
+  out.push(`模型  ${x.model} (${proto}, ${x.stream ? '流式' : '非流式'})`);
+  out.push(`状态  ${x.in_flight === 1 ? '进行中' : (x.status ?? '—')}`);
+  if(x.sid) out.push(`会话  ${x.sid}   前缀匹配 ${n(x.match_len)} 条`);
+  // 上游直接 429/断流时三样 token 都是 0, 这时候还印"命中率 0.0%"只会让
+  // agent 以为这是一次真 miss。整行略过, 由下面的错误行交代发生了什么。
+  const used = prompt || cached || n(x.output_tokens) || n(x.reasoning_tokens);
+  if(used) out.push(`用量  prompt ${num(prompt)} / cached ${num(cached)}`
+    + ` (${prompt ? rate.toFixed(1) + '%' : '—'})`
+    + ` / output ${num(x.output_tokens)} / 推理 ${num(x.reasoning_tokens)}`
+    + (n(x.image_count) ? ` / 图片 ${n(x.image_count)}` : ''));
+  const cost = [];
+  if(x.allowance_usd != null) cost.push(`额度 $${money(x.allowance_usd)}`);
+  if(x.list_cost_usd != null) cost.push(`牌价 $${money(x.list_cost_usd)}`);
+  if(x.billing_source) cost.push(`计费 ${x.billing_source}`);
+  if(cost.length) out.push('成本  ' + cost.join(' · '));
+  const t = [];
+  if(x.ttft_ms != null) t.push(`首字 ${Math.round(x.ttft_ms)}ms`);
+  if(x.duration_ms != null) t.push(`总 ${Math.round(x.duration_ms)}ms`);
+  if(!tpsBad(x.speed_tps)) t.push(`解码 ${x.speed_tps.toFixed(1)} t/s`);
+  if(t.length) out.push('耗时  ' + t.join(' · '));
+  // label 和 kid 可能相同 (没配置 label 时), 那就别印两遍。
+  const kn = keyName(x.key_id);
+  out.push(`Key   ${kn}${x.key_id && x.key_id !== kn ? ` (${x.key_id})` : ''}`);
+  // 日志行印的是 sid[:16], 所以给的是能直接 grep 的前缀; 再叠一层分钟级
+  // 过滤是因为同一个会话会连着几十轮, 光 sid 会匹配出一堆。
+  out.push(x.sid
+    ? `日志  grep "sid=${x.sid.slice(0, 16)}" cache.log | grep "${stamp.slice(0, 11)}"`
+    : `日志  该请求无 sid, 按时间 grep "${stamp.slice(0, 11)}" cache.log`);
+  if(x.error) out.push(`错误  ${x.error}`);
+  return out.join('\n');
+}
+
+// 面板常从局域网 http://192.168.x.x 打开, 那不是安全上下文,
+// navigator.clipboard 直接是 undefined。不留退役的 execCommand 这条路,
+// 这个按钮在真实部署里会 100% 失败 (本机 localhost 测不出来)。
+function legacyCopy(text){
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.cssText = 'position:fixed;top:0;left:-9999px;opacity:0';
+  document.body.appendChild(ta);
+  let ok = false;
+  try{
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    ok = document.execCommand('copy');
+  }catch(e){ ok = false; }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+function copyText(text){
+  if(navigator.clipboard && window.isSecureContext){
+    return navigator.clipboard.writeText(text)
+      .then(()=>true).catch(()=>legacyCopy(text));
+  }
+  return Promise.resolve(legacyCopy(text));
+}
+
+// 按钮本身。重绘时靠 copiedAt 把「刚复制过」的样子贴回去, 所以点完不会
+// 因为下一秒的刷新而闪回未复制态。
+function cpCell(x){
+  const done = copiedAt[x.rid] && Date.now() - copiedAt[x.rid] < 1600;
+  return `<button class="cpbtn${done ? ' done' : ''}" type="button"`
+    + ` data-copy="${esc(x.rid)}"`
+    + ` title="复制这条的排查信息 (时间 / 会话 / token / 成本)"`
+    + ` aria-label="复制这条请求的排查信息">${done ? ICON_OK : ICON_COPY}</button>`;
+}
+
 // 环比角标。上期没有数据时返回空串, 而不是显示一个假的 0% 或 ∞。
 function delta(label, cur, prev){
   if(!prev) return '';
@@ -3637,7 +3724,12 @@ async function tick(){
     // ---- 明细 ----
     $('h-req').textContent = r.length ? '最近 ' + r.length + ' 条' : '';
     const tb = $('rows');
-    if(!r.length){ tb.innerHTML='<tr><td colspan="16" class="empty">暂无记录</td></tr>'; return; }
+    if(!r.length){ tb.innerHTML='<tr><td colspan="17" class="empty">暂无记录</td></tr>'; return; }
+    // 鼠标按在表上时不重绘这张表: 整块 innerHTML 换掉会让 mousedown 与
+    // mouseup 落在不同节点上, 浏览器便在 <tbody> 上派发 click —— 复制按钮
+    // 于是"点不动", 而且只在手慢的时候复现。松开 (或 5 秒兜底) 后再正常刷。
+    if(pressAt && Date.now() - pressAt < 5000) return;
+    rowById = new Map(r.map(x=>[x.rid, x]));
     const isNew = lastTop && r[0] && r[0].rid !== lastTop;
     tb.innerHTML = r.map((x,i)=>{
       const inflight = x.in_flight===1;
@@ -3663,6 +3755,7 @@ async function tick(){
         <td class="g ${x.allowance_usd?'':'dim'}">${x.allowance_usd?money(x.allowance_usd):(x.list_cost_usd?money(x.list_cost_usd):'—')}</td>
         <td class="g l">${multi?`<span class="pill mm">${esc(mm)}</span>`:'<span class="dim">text</span>'}</td>
         <td class="l dim">${x.sid?esc(x.sid.slice(4,14)):''}<span class="dim"> / ${x.match_len??0}</span></td>
+        <td class="act">${cpCell(x)}</td>
       </tr>`;}).join('');
     if(r[0]) lastTop = r[0].rid;
   }catch(e){
@@ -3672,6 +3765,33 @@ async function tick(){
     busy = false;
   }
 }
+
+/* 复制按钮: 事件委托。行是每秒重绘的, 逐个绑监听会在重绘后全部失效,
+   而委托挂在不会换掉的 <tbody> 上。 */
+$('rows').addEventListener('click', ev=>{
+  const b = ev.target.closest ? ev.target.closest('button[data-copy]') : null;
+  if(!b) return;
+  const x = rowById.get(b.dataset.copy);
+  if(!x) return;
+  const text = rowText(x);
+  copyText(text).then(ok=>{
+    if(!ok){                      // 两条路都被拦 (例如浏览器禁了脚本复制) 时别假装成功
+      window.prompt('自动复制被浏览器拦下了, 请手动复制:', text);
+      return;
+    }
+    copiedAt[x.rid] = Date.now();
+    b.classList.add('done');
+    b.innerHTML = ICON_OK;
+    setTimeout(()=>{
+      delete copiedAt[x.rid];
+      b.classList.remove('done');
+      b.innerHTML = ICON_COPY;
+    }, 1600);
+  });
+});
+$('rows').addEventListener('pointerdown', ()=>{ pressAt = Date.now(); });
+window.addEventListener('pointerup',      ()=>{ pressAt = 0; });
+window.addEventListener('pointercancel',  ()=>{ pressAt = 0; });
 
 $('btn-refresh').onclick = () => { tick(); };
 $('btn-csv').onclick = () => {
