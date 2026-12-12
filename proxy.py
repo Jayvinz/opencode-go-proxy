@@ -1321,6 +1321,49 @@ def _media_digest(url: str) -> str:
     return _sha(url, 16)
 
 
+# 入站血缘头 (只读)。WorkBuddy 起子代理时会带上 X-Parent-Conversation-ID,
+# 但主键 X-Conversation-ID 永远指向子自己 —— 也就是说它给了"链路", 没给
+# "用谁的缓存"。记下来是为了回答两件事: ① 子代理请求占多大比例; ② 带父 id
+# 的那些, 其消息前缀是否真与父同源 (决定"按父 id 归一化缓存键"到底能不能
+# 吃到缓存 —— 如果子代理拿到的是压缩摘要, 对上了键也白对)。
+# 只取前 8 位: 够区分不同会话, 又不把完整 id 落进日志。
+_LINEAGE_HEADERS = (
+    ("X-Conversation-ID", "conv"),
+    ("X-Parent-Conversation-ID", "par"),
+    ("X-Agent-Type", "agent"),
+)
+# 压缩是缓存 miss 的头号嫌疑: 客户端一旦压缩, 前缀被重写, 整段重读。
+_COMPACT_HEADERS = ("X-Compaction", "X-Context-Compacted")
+
+
+def _lineage_hint(headers) -> str:
+    """把入站会话血缘头压成一行短摘要; 一个都没有就返回空串 (不占日志)。
+
+    客户端不保证发这些头 (原生 opencode 只发 x-opencode-session), 所以这里
+    必须对缺失、空值、非字符串全部容错, 绝不能因为日志把请求搞挂。
+    """
+    if headers is None:
+        return ""
+    out = []
+    for name, tag in _LINEAGE_HEADERS:
+        try:
+            v = headers.get(name)
+        except Exception:
+            v = None
+        if isinstance(v, str):
+            v = v.strip()
+            if v:
+                out.append(f"{tag}={v[:8]}")
+    for name in _COMPACT_HEADERS:
+        try:
+            if (headers.get(name) or "").strip():
+                out.append("cmp=1")
+                break
+        except Exception:
+            pass
+    return " ".join(out)
+
+
 def _scan_modalities(messages) -> dict:
     """统计请求里出现的输入模态与图片数量。"""
     images = 0
@@ -4510,12 +4553,14 @@ class Handler(BaseHTTPRequestHandler):
         prep_ms = (t0 - t_start) * 1000
 
         if self.debug:
+            hint = _lineage_hint(getattr(self, "headers", None))
             self._emit(
                 f"[REQ ] {rid} {model} proto={proto} stream={int(stream)} "
                 f"msgs={len(view or [])} "
                 f"chars={len(raw)} mod={mod['modalities']} "
                 f"sid={sid[:18]} match={mlen} caller={caller} key={key_id} "
-                f"prep={prep_ms:.1f}ms", level="debug")
+                f"prep={prep_ms:.1f}ms" + (f" {hint}" if hint else ""),
+                level="debug")
 
         payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
 

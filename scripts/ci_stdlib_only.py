@@ -31,6 +31,7 @@ FILES = [
     "scripts/ci_port_busy.py",
     "scripts/ci_money_format.py",
     "scripts/ci_cache_diag.py",
+    "scripts/ci_lineage_hint.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]

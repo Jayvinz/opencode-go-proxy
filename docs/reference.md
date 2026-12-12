@@ -374,6 +374,23 @@ python3 proxy.py --log-mode debug --log-file app.log
 `decode` 前面的 `~` 表示**非流式**请求：那种情况下拿不到真实首字时刻，只能用
 总耗时近似，数值会偏低（含上游排队）。别把它当成解码卡死。
 
+`[REQ ]` 行尾可能多出一段**会话血缘**，仅当客户端主动发了相关头时出现：
+
+```
+[REQ ] c4d553d66c gpt-x ... prep=0.1ms conv=8be26b2a par=aaaaaaaa agent=subagent cmp=1
+```
+
+| 字段 | 来源 | 说明 |
+|---|---|---|
+| `conv` | `X-Conversation-ID` 前 8 位 | 客户端自己的会话 id |
+| `par` | `X-Parent-Conversation-ID` 前 8 位 | 只有子代理请求才带，指向父会话 |
+| `agent` | `X-Agent-Type` | 客户端标记的代理类型 |
+| `cmp` | `X-Compaction` / `X-Context-Compacted` 存在即 `1` | 这一轮是压缩后的重写，前缀大概率作废 |
+
+原生 opencode 客户端不发这些头，此时行尾不多一个字节，与旧日志逐字一致。
+这几个字段**只读**：不参与会话识别，也不转发给上游 —— 它们只是给「这轮为什么
+没命中缓存」多一个确定性证据。
+
 ### 轮转
 
 ```bash

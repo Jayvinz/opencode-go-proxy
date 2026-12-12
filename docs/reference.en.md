@@ -418,6 +418,25 @@ first-token instant to measure, so the total duration is used as an
 approximation and the number reads low (it includes upstream queuing). It does
 not mean decoding stalled.
 
+The `[REQ ]` line can carry a trailing **session lineage** segment, but only
+when the client actually sends those headers:
+
+```
+[REQ ] c4d553d66c gpt-x ... prep=0.1ms conv=8be26b2a par=aaaaaaaa agent=subagent cmp=1
+```
+
+| Field | Source | Meaning |
+|---|---|---|
+| `conv` | first 8 chars of `X-Conversation-ID` | the client's own conversation id |
+| `par` | first 8 chars of `X-Parent-Conversation-ID` | only on subagent requests; points at the parent |
+| `agent` | `X-Agent-Type` | agent type as labelled by the client |
+| `cmp` | `1` when `X-Compaction` / `X-Context-Compacted` is present | this turn follows a compaction; the prefix is probably rewritten |
+
+A native opencode client sends none of these, and then the line is
+byte-identical to the old format. The fields are **read-only**: they never feed
+session identification and are never forwarded upstream — they exist purely to
+give "why did this turn miss the cache" one more hard signal.
+
 ### Rotation
 
 ```bash
