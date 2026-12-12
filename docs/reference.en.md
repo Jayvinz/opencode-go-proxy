@@ -367,6 +367,7 @@ What it does instead:
 
 ```
 [CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
+[CACHE] back  sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | conversation rewound (359->3)
 [CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
                diverged@0 role=system 'Current time 20:15:33 ...' [sid changed] | cache went from N to 0 -> prefix broken
 [CACHE] !!!! first message diverged: the entire prefix is void, this is the worst case
@@ -376,6 +377,7 @@ What it does instead:
 |---|---|
 | `init` | first turn or prompt ≤ 1k tokens — a miss is expected physics, not a bug |
 | `ok` | cache reused |
+| `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `audit_cache_miss.py` counts it separately |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
 ---

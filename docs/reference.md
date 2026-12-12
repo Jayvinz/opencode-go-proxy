@@ -327,6 +327,7 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 
 ```
 [CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached 增长 -> 前缀正常复用
+[CACHE] back  sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | 会话回退 (历史 359->3 条)
 [CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
               分叉@0 role=system '当前时间 20:15:33 …' [sid已变] | 缓存从有到无 -> 前缀被破坏
 [CACHE] !!!! 首条即分叉: 整条前缀作废, 这是最坏情况
@@ -336,6 +337,7 @@ curl http://127.0.0.1:45104/api/callers?hours=24
 |---|---|
 | `init` | 首轮或 prompt ≤ 1k token —— miss 是物理规律，不是 bug |
 | `ok` | 缓存正常复用 |
+| `back` | 会话回退 / 历史被截断：本轮是上一轮的**完整前缀**，只是变短了。缓存的绝对量必然下降，但前缀没被破坏，不算 miss；`audit_cache_miss.py` 单独计数 |
 | `MISS!` | 缓存掉了或被破坏 —— 这是真问题，并附上肇事的那条消息 |
 
 ---

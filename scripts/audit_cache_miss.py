@@ -91,7 +91,7 @@ def parse_log(path: pathlib.Path, year: int):
             if not m:
                 continue
             day, hms, tag, sid, hit, prompt, cached, msgs, prev, rest = m.groups()
-            if tag not in ("ok", "init", "MISS!"):
+            if tag not in ("ok", "init", "MISS!", "back"):
                 continue
             cause, at, changed = classify(rest)
             rows.append({
@@ -143,11 +143,14 @@ def attach(rows, aborts, by_prompt):
 
 def report(rows, aborts, top: int, total_allw: float = 0.0):
     misses = [x for x in rows if x["miss"]]
+    # 回退/截断: 历史变短导致 cached 必然变小, 但前缀是完整的。
+    # 单独计数, 不混进 MISS —— 否则每次"回退重开"都会虚增 miss 账。
+    rewinds = [x for x in rows if x["tag"] == "back"]
 
     print("=== 总量 ===")
-    print("轮次 %d   MISS %d (%.1f%%)   499 中断 %d 次"
+    print("轮次 %d   MISS %d (%.1f%%)   回退/截断 %d 次   499 中断 %d 次"
           % (len(rows), len(misses),
-             100.0 * len(misses) / max(1, len(rows)), len(aborts)))
+             100.0 * len(misses) / max(1, len(rows)), len(rewinds), len(aborts)))
     print("MISS 白读 %.1fM token, 平均 %.0fk/次"
           % (sum(x["wasted"] for x in misses) / 1e6,
              sum(x["wasted"] for x in misses) / max(1, len(misses)) / 1e3))

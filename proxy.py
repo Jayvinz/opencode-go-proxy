@@ -1805,6 +1805,7 @@ class CacheDiag:
                  "same_conversation": same_conv,
                  "base_sid": base_sid,
                  "sid_changed": bool(base_sid and base_sid != sid),
+                 "truncated": False,
                  "diverge_at": None, "diverge_reason": "", "diverge_text": "",
                  "model_switched": bool(prev_meta.get("model")
                                         and prev_meta["model"] != model)}
@@ -1835,7 +1836,13 @@ class CacheDiag:
                     if len(sig) > len(prev_sig):
                         d["diverge_reason"] = f"正常追加 {len(sig)-len(prev_sig)} 条"
                     elif len(sig) < len(prev_sig):
-                        d["diverge_reason"] = f"消息变少 {len(prev_sig)-len(sig)} 条 (历史被截断?)"
+                        # 走到这里说明 k == min(...) == len(sig): 本轮的历史是
+                        # 上轮的**完整前缀**, 只是变短了。这是回退/重开, 不是
+                        # 缓存被破坏 —— 上游那一段前缀仍然有效, cached 变小
+                        # 只是因为本轮 prompt 本身变小了。
+                        d["truncated"] = True
+                        d["diverge_reason"] = (f"消息变少 {len(prev_sig)-len(sig)} 条 "
+                                               f"(会话回退/历史被截断)")
             # 更新基线。注意必须把上一轮的 cached 带过来:
             # record() 要靠它判断"cached 是从有到无, 还是一直没有",
             # 如果这里整个覆盖掉 (曾经就是这样), prev_c 恒为 None,
@@ -1878,6 +1885,13 @@ class CacheDiag:
         # 就无从判断缓存是否变少了。这类请求只能是"首轮"或"持续 miss"。
         if d["first_turn"]:
             d["verdict"] = "首轮 (无可复用前缀, miss 正常)"
+        elif d.get("truncated"):
+            # 会话回退 / 上下文被压缩后重开: 本轮历史是上轮的完整前缀, 只是
+            # 变短。cached 必然比上一轮小 (prompt 本身就小了), 这不是缓存
+            # 失效, 更不该报"全额计费"。实测 12-12 21:04 一条 359->3 条的
+            # 回退被报成"前缀失效", 实际命中 57.8% (省下的正是系统提示)。
+            d["verdict"] = (f"会话回退 (历史 {d.get('prev_msgs')}->{d['msgs']} 条): "
+                            f"前缀完整, cached 变小属正常")
         elif p <= 1024 and c == 0:
             d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
         elif c == 0 and prev_c is None:
@@ -2066,14 +2080,17 @@ class SessionRegistry:
                 rs, sid, dig = self._records[best_pos]
                 # 只保留更长的那个前缀, 并刷新 LRU 位置
                 if len(sig) >= len(rs):
+                    anchor = ""
                     if len(sig) > len(rs):
-                        for item in sig[len(rs):]:
-                            dig = _chain_step(dig, item)
+                        for i in range(len(rs), len(sig)):
+                            dig = _chain_step(dig, sig[i])
+                            if i == 1:
+                                anchor = dig
                     self._records[best_pos] = (sig, sid, dig)
                     # 会话从"只有 1 条"长到"有完整前缀"时补记一次:
                     # 1 条消息就是 system prompt, 几乎人人相同, 不能当身份。
                     if len(rs) < 2 and persist:
-                        self._spool_save(sid, len(sig), dig)
+                        self._spool_save(sid, len(sig), dig, anchor)
                 self._records.append(self._records.pop(best_pos))
                 self._reindex()
                 self.reused += 1
@@ -2083,8 +2100,11 @@ class SessionRegistry:
             # 典型场景是刚重启 (内存表空), 但它对"前缀中段被改写"同样有效。
             sid, mlen = None, 0
             dig = ""
+            anchor = ""
             for i, item in enumerate(sig):
                 dig = _chain_step(dig, item)
+                if i == 1:
+                    anchor = dig
                 # i>=1: 至少两条消息才算证据, 单独一场 system prompt 说明不了
                 # 是谁 —— 同一个客户端的每个会话开头都是一样的。
                 if i >= 1:
@@ -2102,22 +2122,31 @@ class SessionRegistry:
                 self._records.pop(0)
             self._reindex()
             if persist:
-                self._spool_save(sid, len(sig), dig)
+                self._spool_save(sid, len(sig), dig, anchor)
             return sid, mlen
 
-    def _spool_save(self, sid: str, n: int, dig: str):
-        """把"这段前缀属于这个会话"记下来。没有 spool 时只更新内存副本。"""
+    def _spool_save(self, sid: str, n: int, dig: str, anchor: str = ""):
+        """把"这段前缀属于这个会话"记下来。没有 spool 时只更新内存副本。
+
+        anchor 是长度为 2 时的摘要 (H(2)): 与长度无关的身份锚点。有了它,
+        "会话退回到某个更早的点" 之后即使重启也能接回同一个命名空间 —— 否则
+        库里只有最长那个前缀, 短的那一版永远匹配不上。代价是每条会话多一行。
+        """
         if n < 2:
             return
-        self._durable[dig] = (sid, n)
-        if len(self._durable) > 8192:       # 内存副本也要有界
-            self._durable.pop(next(iter(self._durable)))
-        if self._spool is None:
-            return
-        try:
-            self._spool.save_session_prefix(sid, n, dig)
-        except Exception as e:
-            sys.stderr.write(f"[proxy] 会话前缀落盘失败: {e}\n")
+        marks = [(n, dig)]
+        if anchor and anchor != dig:
+            marks.append((2, anchor))
+        for k, d in marks:
+            self._durable[d] = (sid, k)
+            if len(self._durable) > 8192:       # 内存副本也要有界
+                self._durable.pop(next(iter(self._durable)))
+            if self._spool is None:
+                continue
+            try:
+                self._spool.save_session_prefix(sid, k, d)
+            except Exception as e:
+                sys.stderr.write(f"[proxy] 会话前缀落盘失败: {e}\n")
 
     def _reindex(self):
         """重建首消息 -> 位置列表。记录数 <= max(默认1024), 重建成本可忽略。"""
@@ -4093,6 +4122,8 @@ class Handler(BaseHTTPRequestHandler):
         每行都带 verdict 标签, 直接回答"这轮为什么没命中":
           [CACHE] ok      sid=.. hit=92% prompt=1394 cached=1280 | cached 增长
           [CACHE] MISS!   sid=.. hit=0%  prompt=2399 cached=0    | 缓存从有到无
+          [CACHE] back    sid=.. hit=58% prompt=66183 cached=38272 | 会话回退
+                          ^ 历史变短, 但前缀是完整的 —— 不是故障, 也不算 MISS
                           ^ 分叉@0 role=system '当前时间: 19:16…'
 
         timing 只在 debug 模式下用到, 输出逐阶段耗时; prod 模式下这一整段
@@ -4111,7 +4142,10 @@ class Handler(BaseHTTPRequestHandler):
         # 分级: 只有"本该命中却没命中"才算故障。
         # 首轮和短 prompt 的 miss 是物理规律, 不是 bug —— 曾经它们
         # 也被打成 MISS! 加双重告警, 导致真故障被自己的噪音淹没。
-        if "破坏" in v or "下降" in v or "前缀被改写" in v:
+        if d.get("truncated"):
+            # 回退/截断既不是故障, 也不是"首轮", 单独一个 tag 便于统计。
+            severity = "back"
+        elif "破坏" in v or "下降" in v or "前缀被改写" in v:
             severity = "alert"
         elif d["first_turn"] or d["prompt"] <= 1024:
             severity = "info"
@@ -4119,7 +4153,7 @@ class Handler(BaseHTTPRequestHandler):
             severity = "warn"          # 持续 miss, 值得看但不一定是 bug
         else:
             severity = "ok"
-        tag = {"alert": "MISS!", "info": "init", "warn": "MISS!",
+        tag = {"alert": "MISS!", "back": "back", "info": "init", "warn": "MISS!",
                "ok": "ok"}[severity]
         line = (f"[CACHE] {tag:<5} sid={d['sid'][:16]} "
                 f"hit={hit*100:5.1f}% prompt={d['prompt']:<6} "

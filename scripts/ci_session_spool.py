@@ -176,7 +176,9 @@ def test_conv_mode_does_not_write():
           "conv mode keys off the header and must not write digests")
     # 但没带头时它仍然回退到指纹 + 落盘
     reg.resolve(reg.build_sig(history(3, prefix="nohdr")), "m", "")
-    check(len(spool.saves) == 1, "the no-header fallback still persists")
+    check(len(spool.saves) >= 1, "the no-header fallback still persists")
+    check(len({s[0] for s in spool.saves}) == 1,
+          "and every row it writes belongs to one session")
 
 
 def test_real_store_round_trip():
@@ -220,6 +222,41 @@ def test_store_keeps_table_bounded():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_rewind_keeps_the_namespace():
+    """客户端把会话退回到某个点继续（历史变短）不能换命名空间。"""
+    spool = FakeSpool()
+    a = proxy.SessionRegistry(spool=spool)
+    sid_a, _ = a.resolve(a.build_sig(history(60)), "m")
+
+    # 回退到第 20 条: 是原历史的完整前缀, 只是短了
+    sid_short, _ = a.resolve(a.build_sig(history(20)), "m")
+    check(sid_short == sid_a, "a clean rewind keeps the sid within one process")
+
+    # 回退后继续长 -> 内存里最长的那条记录对不上, 应该靠前缀摘要认回来
+    sid_grow, _ = a.resolve(a.build_sig(history(24)), "m")
+    check(sid_grow == sid_a,
+          "growing from the rewound point keeps the sid (not a fresh namespace)")
+
+    b = proxy.SessionRegistry(spool=spool)   # 重启后再回退
+    sid_b, mlen_b = b.resolve(b.build_sig(history(10)), "m")
+    check(sid_b == sid_a, "a rewind after a restart also finds the old sid")
+    check(mlen_b >= 2, "and reports the recognised prefix length (%d)" % mlen_b)
+
+
+def test_rewind_with_edit_keeps_the_namespace():
+    """回退点那条消息被改写: 前缀还剩一大截, 命名空间不该跟着换。"""
+    spool = FakeSpool()
+    a = proxy.SessionRegistry(spool=spool)
+    sid_a, _ = a.resolve(a.build_sig(history(40)), "m")
+
+    edited = history(30)
+    edited[20] = msg("assistant", "rewritten at 20")
+    sid_edit, mlen_edit = a.resolve(a.build_sig(edited), "m")
+    check(sid_edit == sid_a,
+          "editing the rewind point must not open a new namespace")
+    check(mlen_edit >= 2, "the shared head is still recognised (%d)" % mlen_edit)
+
+
 def test_wiring():
     src = (ROOT / "proxy.py").read_text(encoding="utf-8")
     check("CREATE TABLE IF NOT EXISTS session_prefix" in src,
@@ -237,6 +274,8 @@ def main():
                test_no_spool_is_unchanged,
                test_broken_spool_does_not_hurt,
                test_conv_mode_does_not_write,
+               test_rewind_keeps_the_namespace,
+               test_rewind_with_edit_keeps_the_namespace,
                test_real_store_round_trip,
                test_store_keeps_table_bounded,
                test_wiring):

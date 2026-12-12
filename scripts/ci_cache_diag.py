@@ -208,7 +208,54 @@ def test_normal_append_ok():
 
 
 # ---------------------------------------------------------------------------
-# 6. speed_tps must be NULL when the generation phase was too short to time.
+# 6. A conversation rewound to an earlier point must not be called a failure.
+#    Real case (12-12 21:04, conv=8aa2dd13): 359 messages -> 3 messages, same
+#    namespace, 38,272 of 66,183 tokens still cached (57.8%). The old verdict
+#    read "cached 下降 (260992->38272) -> 前缀部分失效" and the extra alarm said
+#    "本轮全额计费" -- both false: the prefix was intact, the prompt got smaller.
+# ---------------------------------------------------------------------------
+def test_rewind_is_not_a_failure():
+    print("rewind to an earlier point is not an alarm")
+    diag = CacheDiag()
+    sid = "ses_rewind"
+    long_hist = _hist(120, "rw")
+    d0 = diag.compare(sid, diag.raw_sig(long_hist), long_hist, "m")
+    finish(diag, d0, 200000, 199000)
+
+    # 回退到前 3 条: 与上一轮完全相同的前缀, 只是短了
+    short = long_hist[:3]
+    d = diag.compare(sid, diag.raw_sig(short), short, "m")
+    check(d.get("truncated") is True, "a rewind is marked truncated")
+    check(d["first_turn"] is False, "a rewind is not a first turn")
+    r = finish(diag, d, 66183, 38272)
+    check(not is_alarm(r["verdict"]),
+          "a rewind must not alarm (got %r)" % r["verdict"])
+    check("回退" in r["verdict"], "verdict should say 回退 (got %r)" % r["verdict"])
+
+
+def test_rewind_plus_rewrite_still_counts():
+    print("shrink + rewrite is still suspicious")
+    diag = CacheDiag()
+    sid = "ses_rw2"
+    long_hist = _hist(120, "rwb")
+    d0 = diag.compare(sid, diag.raw_sig(long_hist), long_hist, "m")
+    finish(diag, d0, 200000, 199000)
+
+    # 截短到 40 条, 并且第 20 条也改了 -> 不是干净的回退
+    short = list(long_hist[:40])
+    short[20] = msg("assistant", "edited at 20")
+    d = diag.compare(sid, diag.raw_sig(short), short, "m")
+    check(d.get("truncated") is False,
+          "a shrunk-but-rewritten history is not a clean rewind")
+    r = finish(diag, d, 80000, 0)
+    check(r["verdict"] != "", "it still gets a verdict")
+    # 这种情况确实丢了缓存, 允许按 miss/改写 报出来
+    check(not r["verdict"].startswith("会话回退"),
+          "and it must not be excused as a plain rewind (got %r)" % r["verdict"])
+
+
+# ---------------------------------------------------------------------------
+# 7. speed_tps must be NULL when the generation phase was too short to time.
 #    A 0.4ms "generation" (whole response in one TCP packet) produced
 #    141000 t/s and dragged the dashboard average from 122 to 484.
 # ---------------------------------------------------------------------------
@@ -299,6 +346,8 @@ def main():
                test_real_diverge_still_alarms,
                test_empty_history,
                test_normal_append_ok,
+               test_rewind_is_not_a_failure,
+               test_rewind_plus_rewrite_still_counts,
                test_short_gen_no_speed,
                test_dashboard_hides_impossible_tps):
         fn()
