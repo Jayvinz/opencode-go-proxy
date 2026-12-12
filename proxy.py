@@ -141,7 +141,52 @@ UPSTREAM = os.environ.get(
 UPSTREAM_MODELS = os.environ.get(
     "OPENCODE_UPSTREAM_MODELS",
     "https://opencode.ai/inference/go/v1/models")
+
+
+def _sibling_url(url: str, leaf: str) -> str:
+    """把 chat 端点换成同级的响应端点。
+
+    chat 端点的形状是 <prefix>/chat/completions, 响应端点是
+    <prefix>/responses —— 注意少了 chat 这一段, 所以"只换最后一个叶子"
+    会得到 /v1/chat/responses 这种不存在的路径。先按已知后缀整体替换,
+    认不出来才退回换叶子, 这样自定义前缀 (OPENCODE_UPSTREAM) 也不会失效。
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.rstrip("/")
+    # 不用 for/else: 这里的 else 会被读成 if 的分支, 而它其实是"循环没
+    # break"。显式一个 cut 更好读, 也免得以后有人往里加分支时踩坑。
+    cut = 0
+    for suffix in ("/chat/completions", "/completions"):
+        if path.endswith(suffix):
+            cut = len(suffix)
+            break
+    if cut:
+        path = path[:-cut] + "/" + leaf
+    else:
+        head, _, last = path.rpartition("/")
+        path = (head + "/" + leaf) if last else (path + "/" + leaf)
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
+# 有些模型在上游是走 OpenAI Responses 协议实现的 (例如 subq-savant 系列)。
+# 它们的 chat/completions 是靠网关同协议转换出来的, 而那层转换会破坏
+# 工具结果的形状, 导致任何带 tool 历史的请求都 400。原生 responses 端点
+# 把这类请求原样交给上游, 绕开转换。
+UPSTREAM_RESPONSES = os.environ.get(
+    "OPENCODE_UPSTREAM_RESPONSES", "") or _sibling_url(UPSTREAM, "responses")
 UA = "workbuddy-local-bridge/4.1"
+
+# 支持的两个下游端点 -> 协议名。协议名同时用于记账 (requests.protocol)
+# 和响应解析 (usage 字段与 SSE 事件在两种协议里完全不同)。
+PROTO_CHAT = "chat"
+PROTO_RESPONSES = "responses"
+ENDPOINTS = {
+    "/v1/chat/completions": PROTO_CHAT,
+    "/chat/completions": PROTO_CHAT,
+    "/v1/responses": PROTO_RESPONSES,
+    "/responses": PROTO_RESPONSES,
+}
 
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.db")
 
@@ -1280,6 +1325,68 @@ def _scan_modalities(messages) -> dict:
             "audio": audio, "video": video}
 
 
+def _responses_view(body: dict) -> list:
+    """把 Responses 请求的 input 投影成 chat 形状的消息列表。
+
+    只为复用会话识别与缓存诊断 —— 它们都建立在"消息列表 + 逐条指纹"上,
+    而 responses 的 input 是一串 item。投影必须是确定性的: 同一段对话历史
+    每轮都要得到同样指纹, 否则会话 id 每次都变, 缓存诊断永远在报新会话。
+
+    reasoning item 被跳过: 它带着每轮都变的 encrypted_content, 而且不可读,
+    放进指纹只会让会话漂移。
+    """
+    out = []
+    ins = body.get("instructions")
+    if isinstance(ins, str) and ins.strip():
+        out.append({"role": "system", "content": ins})
+    inp = body.get("input")
+    if isinstance(inp, str):
+        out.append({"role": "user", "content": inp})
+        return out
+    if not isinstance(inp, list):
+        return out
+    for it in inp:
+        if isinstance(it, str):
+            out.append({"role": "user", "content": it})
+            continue
+        if not isinstance(it, dict):
+            continue
+        t = it.get("type") or "message"
+        if t == "message":
+            out.append({"role": it.get("role") or "user",
+                        "content": it.get("content")})
+        elif t == "function_call":
+            out.append({"role": "assistant", "content": None, "tool_calls": [{
+                "id": it.get("call_id") or it.get("id") or "",
+                "type": "function",
+                "function": {"name": it.get("name") or "",
+                             "arguments": it.get("arguments") or ""}}]})
+        elif t == "function_call_output":
+            out.append({"role": "tool",
+                        "tool_call_id": it.get("call_id") or "",
+                        "content": it.get("output")})
+        elif t == "reasoning":
+            continue
+        elif t.endswith("_call"):        # local_shell_call / computer_call 等
+            out.append({"role": "assistant", "content": None, "tool_calls": [{
+                "id": it.get("call_id") or it.get("id") or "",
+                "type": "function",
+                "function": {"name": t,
+                             "arguments": json.dumps(it.get("action") or {},
+                                                     sort_keys=True,
+                                                     ensure_ascii=False)}}]})
+        elif t.endswith("_output"):      # local_shell_call_output 等
+            out.append({"role": "tool",
+                        "tool_call_id": it.get("call_id") or "",
+                        "content": it.get("output")})
+        else:
+            # 未知 item 不丢: 用稳定序列化参与指纹, 至少不会让它每次
+            # 都算成"新增内容"。
+            out.append({"role": "user", "content": json.dumps(
+                it, sort_keys=True, ensure_ascii=False)})
+    return out
+
+
 def _msg_signature(m: dict, strip: bool) -> str:
     parts = [str(m.get("role", ""))]
     c = m.get("content")
@@ -1852,6 +1959,7 @@ CREATE TABLE IF NOT EXISTS requests (
   ts             REAL    NOT NULL,
   model          TEXT    NOT NULL DEFAULT '',
   stream         INTEGER NOT NULL DEFAULT 0,
+  protocol       TEXT    DEFAULT 'chat',
   status         INTEGER,
   sid            TEXT    DEFAULT '',
   match_len      INTEGER DEFAULT 0,
@@ -2003,7 +2111,11 @@ class Store:
                          # 实际服务这次请求的上游 key (池里的 kid)。
                          # 面板按它过滤/统计。老库里可能是 caller 短码
                          # (旧版允许客户端自带上游 key 时留下的)。
-                         ("key_id", "TEXT DEFAULT ''")):
+                         ("key_id", "TEXT DEFAULT ''"),
+                         # 下游用的是哪套协议: chat / responses。
+                         # 同一模型可能两种协议都能进, 但只有 responses
+                         # 路径能把工具结果原样交给上游, 排障时要能区分。
+                         ("protocol", "TEXT DEFAULT 'chat'")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
         self._conn.execute(
@@ -2011,11 +2123,12 @@ class Store:
 
     # -- 写入 -----------------------------------------------------
     def begin(self, **kw) -> int:
-        cols = ["rid", "ts", "model", "stream", "sid", "match_len",
+        cols = ["rid", "ts", "model", "stream", "protocol", "sid", "match_len",
                 "image_count", "audio_count", "video_count", "modalities",
                 "caller", "key_id"]
         vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
                 kw.get("model", ""), 1 if kw.get("stream") else 0,
+                kw.get("protocol", PROTO_CHAT),
                 kw.get("sid", ""), kw.get("match_len", 0),
                 kw.get("image_count", 0), kw.get("audio_count", 0),
                 kw.get("video_count", 0), kw.get("modalities", "text"),
@@ -2584,7 +2697,7 @@ class Store:
         rs = self._reader().execute(sql, params).fetchall()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["时间", "模型", "流式", "状态", "Key", "首字ms", "持续ms",
+        w.writerow(["时间", "模型", "流式", "协议", "状态", "Key", "首字ms", "持续ms",
                     "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
                     "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
                     "图片", "模态", "会话", "匹配", "错误"])
@@ -2592,7 +2705,8 @@ class Store:
             p, c = r["prompt_tokens"] or 0, r["cached_tokens"] or 0
             w.writerow([
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
-                r["model"], "是" if r["stream"] else "否", r["status"] or "",
+                r["model"], "是" if r["stream"] else "否",
+                r["protocol"] or "chat", r["status"] or "",
                 r["key_id"] or "",
                 None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
                 None if r["duration_ms"] is None else round(r["duration_ms"], 1),
@@ -3335,7 +3449,7 @@ async function tick(){
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
         <td class="l dim" title="${esc(x.key_id||'')}">${esc(keyName(x.key_id))}</td>
-        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span></td>
+        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':''}</td>
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
@@ -3399,6 +3513,12 @@ class Handler(BaseHTTPRequestHandler):
     store: Store | None = None
     catalog: ModelCatalog | None = None
     cache_diag: CacheDiag | None = None
+    # 响应协议端点。默认与 chat 端点同主机 (只是换了叶子路径),
+    # 这时 resp_pool 就是 pool 本身, 连接照旧复用; 只有主机不同
+    # 才会是另一个池。
+    pool = None
+    resp_pool = None
+    responses_path = None
     debug = False
 
     def log_message(self, fmt, *a):
@@ -3815,26 +3935,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                       # noqa: BLE001
             self._internal_error(e)
 
-    def _send_upstream(self, payload: bytes, headers: dict):
+    def _send_upstream(self, payload: bytes, headers: dict, pool=None,
+                       path=None):
         """发一次 POST 到上游。返回 (resp, conn, acq_ms, was_reused, err)。
 
         只重试"确定请求体没送达"的失败 —— 详见 _do_POST 里那段说明。
         resp 为 None 表示这一轮彻底失败, err 是原因。
+
+        pool 默认是 chat 端点那个。响应协议走同一个上游主机时复用同一个
+        连接池 (连接只认 host:port, 不认 path), 只有主机真的不同才会传进来
+        另一个池。
         """
+        pool = pool or self.pool
         conn = resp = None
         last_err = None
         acq_ms = 0.0
         was_reused = False
         for attempt in (0, 1):
             t_acq = time.perf_counter()
-            c = self.pool.acquire()
+            c = pool.acquire()
             acq_ms = (time.perf_counter() - t_acq) * 1000
             # 本次拿到的到底是复用的连接还是新建的 —— 累计计数器回答不了
             # 这个问题, 而"每次都新建"正是 TLS 握手 370ms 的来源。
             was_reused = getattr(c, "_from_pool", False)
             sent = False
             try:
-                c.request("POST", self.pool.path, body=payload, headers=headers)
+                c.request("POST", path or pool.path, body=payload,
+                          headers=headers)
                 sent = True          # 请求已写出, 此后失败一律不重试
                 resp = c.getresponse()
                 conn = c
@@ -3844,17 +3971,17 @@ class Handler(BaseHTTPRequestHandler):
                 # 请求可能已送达并计费, 重试会二次扣费 -> 不重试。
                 # 顺序要紧: RemoteDisconnected 同时继承 ConnectionResetError,
                 # 放在下面那一条分支之后会被它先捕获, 这个分支就成了死代码。
-                self.pool.release(c, ok=False)
+                pool.release(c, ok=False)
                 last_err = e
                 break
             except (BrokenPipeError, ConnectionResetError,
                     ConnectionAbortedError) as e:
-                self.pool.release(c, ok=False)
+                pool.release(c, ok=False)
                 last_err = e
                 if sent or attempt == 1:
                     break
             except Exception as e:
-                self.pool.release(c, ok=False)
+                pool.release(c, ok=False)
                 last_err = e
                 break
         return None, None, acq_ms, was_reused, last_err
@@ -3908,7 +4035,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": n > 0, "count": n, "error": self.catalog.last_error})
             return
 
-        if path not in ("/v1/chat/completions", "/chat/completions"):
+        proto = ENDPOINTS.get(path)
+        if proto is None:
             self._err(404, "not found")
             return
 
@@ -3933,13 +4061,18 @@ class Handler(BaseHTTPRequestHandler):
         override = body.pop("session_id", None) or body.pop("session", None)
         stream = bool(body.get("stream"))
         model = str(body.get("model") or "")
-        mod = _scan_modalities(body.get("messages"))
+        # 两套协议共用下面所有逻辑 (会话识别 / 缓存诊断 / 模态统计 / 记账),
+        # 差异只在这一行: responses 没有 messages, 把它的 input 投影成
+        # chat 形状。投影是确定性的, 所以同一段历史两轮之间指纹稳定。
+        view = (body.get("messages") if proto == PROTO_CHAT
+                else _responses_view(body))
+        mod = _scan_modalities(view)
 
         if isinstance(override, str) and override.strip():
             sid, mlen = override.strip(), -1
             sig = ()
         else:
-            sig = self.registry.build_sig(body.get("messages"))
+            sig = self.registry.build_sig(view)
             sid, mlen = self.registry.resolve(sig, model)
 
         # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
@@ -3962,14 +4095,15 @@ class Handler(BaseHTTPRequestHandler):
         if sig and self.cache_diag is not None:
             try:
                 diag = self.cache_diag.compare(
-                    sid, self.cache_diag.raw_sig(body.get("messages")),
-                    body.get("messages") or [], model)
+                    sid, self.cache_diag.raw_sig(view), view, model)
             except Exception as e:
                 if self.debug:
                     sys.stderr.write(f"[proxy] 诊断异常: {e!r}\n")
 
-        # 流式必须显式要 usage, 否则拿不到 token / 缓存数据
-        if stream:
+        # 流式必须显式要 usage, 否则拿不到 token / 缓存数据。
+        # 只有 chat 协议有这个字段; responses 的用量默认就在终止事件里,
+        # 塞进去会被上游以"未知参数"拒绝。
+        if stream and proto == PROTO_CHAT:
             so = body.get("stream_options")
             if not isinstance(so, dict):
                 so = {}
@@ -3977,7 +4111,8 @@ class Handler(BaseHTTPRequestHandler):
             body["stream_options"] = so
 
         rid = uuid.uuid4().hex[:10]
-        rowid = self.store.begin(rid=rid, model=model, stream=stream, sid=sid,
+        rowid = self.store.begin(rid=rid, model=model, stream=stream,
+                                 protocol=proto, sid=sid,
                                  match_len=mlen, image_count=mod["count"],
                                  audio_count=mod["audio"], video_count=mod["video"],
                                  modalities=mod["modalities"], caller=caller,
@@ -3989,8 +4124,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.debug:
             self._emit(
-                f"[REQ ] {rid} {model} stream={int(stream)} "
-                f"msgs={len(body.get('messages') or [])} "
+                f"[REQ ] {rid} {model} proto={proto} stream={int(stream)} "
+                f"msgs={len(view or [])} "
                 f"chars={len(raw)} mod={mod['modalities']} "
                 f"sid={sid[:18]} match={mlen} caller={caller} key={key_id} "
                 f"prep={prep_ms:.1f}ms", level="debug")
@@ -4021,6 +4156,12 @@ class Handler(BaseHTTPRequestHandler):
         was_reused = False
         detail = b"{}"
         attempt = 0
+        # 两种协议可能落在不同上游主机上 (默认是同一台的兄弟路径)。
+        # 同主机时两者共用同一个连接池: HTTP/1.1 的复用只认 host:port,
+        # 一条连接可以先后发不同 path, 没必要为另一个路径重开 TLS。
+        up_pool = self.pool if proto == PROTO_CHAT else (self.resp_pool
+                                                         or self.pool)
+        up_path = self.responses_path if proto == PROTO_RESPONSES else None
         while True:
             attempt += 1
             if key_entry is not None:
@@ -4035,7 +4176,7 @@ class Handler(BaseHTTPRequestHandler):
                 "x-opencode-session": sid,
             }
             resp, conn, acq_ms, was_reused, last_err = \
-                self._send_upstream(payload, headers)
+                self._send_upstream(payload, headers, up_pool, up_path)
             if resp is None:
                 break
             status = resp.status
@@ -4050,7 +4191,7 @@ class Handler(BaseHTTPRequestHandler):
                 detail = resp.read() or b"{}"
             except Exception:
                 detail = b"{}"
-            self.pool.release(conn, ok=True)
+            up_pool.release(conn, ok=True)
             conn = None
             err_txt = _extract_error(detail)
 
@@ -4104,9 +4245,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = resp.read()
             finally:
-                self.pool.release(conn, ok=True)
+                up_pool.release(conn, ok=True)
             el = (time.perf_counter() - t0) * 1000
-            usage = _parse_usage_bytes(data)
+            usage = _parse_usage_bytes(data, proto)
             # 非流式没有逐字输出, 无法分离首字与生成期。
             # 口径: TTFT 记为总耗时 (拿到完整结果才算"首字"),
             #       gen_ms 同样取总耗时 -> 速度 = output/总耗时,
@@ -4140,7 +4281,7 @@ class Handler(BaseHTTPRequestHandler):
                     probe += chunk
                     while b"\n" in probe:
                         line, probe = probe.split(b"\n", 1)
-                        if _sse_has_content(line):
+                        if _sse_has_content(line, proto):
                             seen = True
                             ttft = (time.perf_counter() - t0) * 1000
                             break
@@ -4159,7 +4300,7 @@ class Handler(BaseHTTPRequestHandler):
             end_ms = (time.perf_counter() - t0) * 1000
             # 流式: 纯生成耗时 = 总耗时 - 首字耗时, 这才是解码速度的真实分母
             gen = (end_ms - ttft) if ttft is not None else end_ms
-            usage = _scan_usage(tail)
+            usage = _scan_usage(tail, proto)
             # 不钳位。以前这里写 max(gen, 1.0) 是为了防除以 0, 但那样会把
             # "首字与结尾同一瞬间"的 0.4ms 变成 1.0ms, 一个假数字反而看起来
             # 正常。除以 0 的风险已经在 finish() 里按 MIN_GEN_MS_FOR_TPS 处理,
@@ -4198,7 +4339,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         finally:
             # 流未正常读完 (客户端断开/异常) 时连接状态不确定, 直接丢弃
-            self.pool.release(conn, ok=conn_ok)
+            up_pool.release(conn, ok=conn_ok)
 
 
 # ================================================================ 解析
@@ -4214,7 +4355,7 @@ def _extract_error(detail: bytes) -> str:
         return detail[:200].decode("utf-8", "replace")
 
 
-def _usage_from_obj(d: dict) -> dict:
+def _usage_from_obj(d: dict, proto: str = PROTO_CHAT) -> dict:
     """解析用量 + 费用。
 
     费用字段口径 (见 docs/console/api/inference#cost):
@@ -4224,17 +4365,28 @@ def _usage_from_obj(d: dict) -> dict:
       usage.opencode.billing_source -> free/balance/go/go-plus/byok
     注意: 部分模型不带 opencode 块 (如 deepseek-v4-pro), 此时费用留空而非记 0,
           以便和"确实免费"区分开。
+
+    两种协议的 usage 字段名不同, 但语义一一对应:
+      chat      prompt_tokens / completion_tokens / *_tokens_details
+      responses input_tokens  / output_tokens     / *_tokens_details
+    费用块两边同名, 所以只换 token 那三处。
     """
     u = d.get("usage") or {}
-    pdet = u.get("prompt_tokens_details") or {}
-    cdet = u.get("completion_tokens_details") or {}
+    if proto == PROTO_RESPONSES:
+        pdet = u.get("input_tokens_details") or {}
+        cdet = u.get("output_tokens_details") or {}
+        ptok, otok = u.get("input_tokens"), u.get("output_tokens")
+    else:
+        pdet = u.get("prompt_tokens_details") or {}
+        cdet = u.get("completion_tokens_details") or {}
+        ptok, otok = u.get("prompt_tokens"), u.get("completion_tokens")
     oc = u.get("opencode") or {}
 
     cost = u.get("cost")
     return {
-        "prompt_tokens": u.get("prompt_tokens") or 0,
+        "prompt_tokens": ptok or 0,
         "cached_tokens": pdet.get("cached_tokens") or 0,
-        "output_tokens": u.get("completion_tokens") or 0,
+        "output_tokens": otok or 0,
         "reasoning_tokens": cdet.get("reasoning_tokens") or 0,
         "cost_usd": cost if isinstance(cost, (int, float)) else None,
         "list_cost_usd": oc.get("list_cost"),
@@ -4243,14 +4395,27 @@ def _usage_from_obj(d: dict) -> dict:
     }
 
 
-def _parse_usage_bytes(data: bytes) -> dict:
+def _parse_usage_bytes(data: bytes, proto: str = PROTO_CHAT) -> dict:
     try:
-        return _usage_from_obj(json.loads(data))
+        return _usage_from_obj(json.loads(data), proto)
     except Exception:
         return {}
 
 
-def _sse_has_content(line: bytes) -> bool:
+# Responses 流里, 哪些事件代表"模型开始吐内容"。
+# response.created / response.in_progress 只是握手, 早于任何生成,
+# 把它们算成首字会让 TTFT 少算几十毫秒甚至上百毫秒。
+# reasoning 的 delta 事件算首字, 与 chat 侧把 delta.reasoning_content
+# 计入首字的口径一致 —— 可见内容确实已经开始流了。
+_RESP_FIRST_EVENTS = {
+    "response.output_text.delta",
+    "response.function_call_arguments.delta",
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_text.delta",
+}
+
+
+def _sse_has_content(line: bytes, proto: str = PROTO_CHAT) -> bool:
     if not line.startswith(b"data:"):
         return False
     payload = line[5:].strip()
@@ -4260,6 +4425,17 @@ def _sse_has_content(line: bytes) -> bool:
         d = json.loads(payload)
     except Exception:
         return False
+    if proto == PROTO_RESPONSES:
+        t = d.get("type") or ""
+        if t in _RESP_FIRST_EVENTS:
+            return True
+        if t == "response.output_item.added":
+            # reasoning item 的 added 早于任何可见内容, 只表示"开始思考"。
+            # 真正的首字由上面的 delta 事件负责, 这里只兜住"没有 delta
+            # 但直接给整块输出"的实现, 且只认 message / function_call。
+            return (d.get("item") or {}).get("type") in ("message",
+                                                         "function_call")
+        return False
     for ch in d.get("choices") or []:
         dl = ch.get("delta") or {}
         if dl.get("content") or dl.get("reasoning_content") or dl.get("tool_calls"):
@@ -4267,7 +4443,7 @@ def _sse_has_content(line: bytes) -> bool:
     return False
 
 
-def _scan_usage(tail: bytes) -> dict:
+def _scan_usage(tail: bytes, proto: str = PROTO_CHAT) -> dict:
     if not tail:
         return {}
     for raw in reversed(tail.split(b"\n")):
@@ -4281,8 +4457,18 @@ def _scan_usage(tail: bytes) -> dict:
             d = json.loads(payload)
         except Exception:
             continue
+        if proto == PROTO_RESPONSES:
+            # responses 的用量挂在事件里: 终止帧形如
+            # {"type":"response.completed","response":{"usage":{...}}},
+            # 少数实现直接放在顶层。
+            u = d.get("usage")
+            if not isinstance(u, dict):
+                u = (d.get("response") or {}).get("usage")
+            if isinstance(u, dict) and u:
+                return _usage_from_obj({"usage": u}, proto)
+            continue
         if d.get("usage"):
-            return _usage_from_obj(d)
+            return _usage_from_obj(d, proto)
     return {}
 
 
@@ -4452,6 +4638,18 @@ def main():
     Handler.store = store
     Handler.catalog = catalog
     Handler.pool = UpstreamPool(UPSTREAM)
+    # 响应协议端点 (POST /v1/responses) 的落点。默认是 chat 端点的兄弟
+    # 路径, 同一台主机 —— 于是连接池可以共用, 只换 path。显式配了另一个
+    # 主机才会多开一个池。
+    _u_chat = urllib.parse.urlsplit(UPSTREAM)
+    _u_resp = urllib.parse.urlsplit(UPSTREAM_RESPONSES)
+    if (_u_chat.hostname, _u_chat.port) == (_u_resp.hostname, _u_resp.port):
+        Handler.resp_pool = Handler.pool
+        Handler.responses_path = _u_resp.path + (
+            ("?" + _u_resp.query) if _u_resp.query else "")
+    else:
+        Handler.resp_pool = UpstreamPool(UPSTREAM_RESPONSES)
+        Handler.responses_path = None
     Handler.cache_diag = CacheDiag()
     Handler.registry = cls(max_entries=args.max_sessions, strip=not args.no_strip)
 
@@ -4541,6 +4739,8 @@ def main():
          f"available={sum(1 for k in key_pool.snapshot() if k['available'])}"
          if len(key_pool) else "[proxy] 上游key  n=0 (未配置, /v1 将返回 503)"),
         f"[proxy] 模型地址 {shown}/v1/chat/completions",
+        f"[proxy] 响应端点 "
+        f"{shown}/v1/responses  -> {UPSTREAM_RESPONSES}",
         f"[proxy] 日志     {args.log_mode} -> {log_desc}",
         f"[proxy] 缓存诊断 已开启"
         + ("  (debug: 含逐阶段耗时)" if args.log_mode == "debug" else ""),

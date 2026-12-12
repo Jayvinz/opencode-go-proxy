@@ -208,8 +208,43 @@ the two differ by ~1.9× and mixing them would mislead.
 | `GET /api/breakdown?hours=24` | per-model aggregation |
 | `GET /api/callers?hours=24` | per-caller usage |
 | `GET /api/export.csv?hours=24&key=` | CSV export |
-| `POST /v1/chat/completions` | the actual proxy |
+| `POST /v1/chat/completions` | the actual proxy (chat protocol) |
+| `POST /v1/responses` | same forwarding, OpenAI Responses protocol |
 | `GET /v1/models` | proxied model list |
+
+### The Responses endpoint
+
+Some models are implemented on the Responses protocol upstream (the
+`subq-savant` family, for example). Their `chat/completions` is produced by a
+gateway-side translation, and that translation breaks **tool results**: the
+first turn — with `tools` declared — is fine and the model really does return
+`tool_calls`, but the second turn, the one that sends the result back, always
+fails with
+
+```
+400 Upstream request failed: [validation_error] Validation failed:
+    input/6/output: must be string; input/6/output: must be array;
+    input/6/output: must match a schema in anyOf
+```
+
+`input/N/output` is where `function_call_output.output` sits in the Responses
+schema — not message number N, but item N of the translated array. Requests like
+that only work natively: `POST /v1/responses` hands the body to the gateway's
+own `/v1/responses` untouched, so the tool result never passes through the
+broken translation.
+
+```bash
+curl http://127.0.0.1:45104/v1/responses \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer public" \
+  -d '{"model":"subq-savant-1.4-free","input":"say hi"}'
+```
+
+Session headers, key pool and accounting are identical to the chat endpoint (the
+dashboard row gets a `resp` marker), and `requests.protocol` records which
+protocol was used. The target defaults to the sibling path of
+`OPENCODE_UPSTREAM` — same host means a shared connection pool; override with
+`OPENCODE_UPSTREAM_RESPONSES=<url>`.
 
 ---
 

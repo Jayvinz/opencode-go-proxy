@@ -197,8 +197,37 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `GET /api/breakdown?hours=24` | 逐模型聚合 |
 | `GET /api/callers?hours=24` | 按调用方分账 |
 | `GET /api/export.csv?hours=24&key=` | CSV 导出 |
-| `POST /v1/chat/completions` | 代理主入口 |
+| `POST /v1/chat/completions` | 代理主入口（chat 协议） |
+| `POST /v1/responses` | 同一套转发，走 OpenAI Responses 协议 |
 | `GET /v1/models` | 透传模型列表 |
+
+### Responses 协议端点
+
+有些模型在上游本身就是 Responses 协议实现的（例如 `subq-savant` 系列）。
+它们的 `chat/completions` 由网关现翻译出来，而那层翻译会把**工具结果**翻坏：
+首轮（声明 `tools`）正常，模型也确实返回 `tool_calls`，第二轮把结果回传就必挂
+
+```
+400 Upstream request failed: [validation_error] Validation failed:
+    input/6/output: must be string; input/6/output: must be array;
+    input/6/output: must match a schema in anyOf
+```
+
+`input/N/output` 就是 Responses 协议里 `function_call_output.output` 的位置 ——
+不是第 N 条消息，是翻译后数组里的第 N 个 item。这类请求只能走原生协议：
+`POST /v1/responses` 把请求体原样交给上游同一个网关的 `/v1/responses`，
+工具结果不再经过那层翻译。
+
+```bash
+curl http://127.0.0.1:45104/v1/responses \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer public" \
+  -d '{"model":"subq-savant-1.4-free","input":"say hi"}'
+```
+
+会话头、key 池、记账与 chat 端点完全一致（面板明细里那一行会多一个 `resp` 标记），
+`requests.protocol` 记录走了哪套协议。落点默认由 `OPENCODE_UPSTREAM` 推同级路径，
+同主机时与 chat 端点共用连接池；要另指就设 `OPENCODE_UPSTREAM_RESPONSES=<url>`。
 
 ---
 

@@ -48,7 +48,7 @@ jobs:
             scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
             scripts/ci_port_busy.py scripts/ci_money_format.py \
             scripts/ci_cache_diag.py scripts/ci_key_pool.py \
-            scripts/ci_speed_metric.py
+            scripts/ci_speed_metric.py scripts/ci_responses_protocol.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -103,6 +103,15 @@ jobs:
       - name: End-to-end cache reuse against mock upstream
         shell: bash
         run: python scripts/ci_e2e_cache.py
+
+      # POST /v1/responses exists because some models upstream are implemented
+      # on the Responses protocol, and their chat/completions path mangles tool
+      # results (`input/N/output` validation errors). Forwarding only works if
+      # the request really lands on the sibling /responses path — so the mock
+      # here 404s anything else instead of accepting it quietly.
+      - name: Responses protocol endpoint
+        shell: bash
+        run: python scripts/ci_responses_protocol.py
 
       - name: Downstream access-key gating
         shell: bash

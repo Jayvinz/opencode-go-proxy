@@ -221,6 +221,7 @@ PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 | 路径 | 是否鉴权 |
 |---|---|
 | `/v1/chat/completions` | 是 |
+| `/v1/responses` | 是（同一道闸，两套协议不分开授权） |
 | `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
 | `/api/*`（面板数据） | 是 |
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
