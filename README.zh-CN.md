@@ -199,6 +199,8 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `GET /api/export.csv?hours=24&key=` | CSV 导出 |
 | `POST /v1/chat/completions` | 代理主入口（chat 协议） |
 | `POST /v1/responses` | 同一套转发，走 OpenAI Responses 协议 |
+| `POST /v1/messages` | 同一套转发，走 Anthropic Messages 协议 |
+| `POST /v1/messages/count_tokens` | 上下文计数，透明转发、不记账 |
 | `GET /v1/models` | 透传模型列表 |
 
 ### Responses 协议端点
@@ -228,6 +230,35 @@ curl http://127.0.0.1:45104/v1/responses \
 会话头、key 池、记账与 chat 端点完全一致（面板明细里那一行会多一个 `resp` 标记），
 `requests.protocol` 记录走了哪套协议。落点默认由 `OPENCODE_UPSTREAM` 推同级路径，
 同主机时与 chat 端点共用连接池；要另指就设 `OPENCODE_UPSTREAM_RESPONSES=<url>`。
+
+### Anthropic Messages 端点
+
+Claude 系客户端（Claude Code、Anthropic SDK）说的是 Messages 协议。同一个网关
+也有原生实现，所以 `POST /v1/messages` 把请求原样转给
+`.../anthropic/v1/messages`：`system`、`tools`（`input_schema`）、`thinking`、
+`tool_use` / `tool_result` 都不经过任何翻译。
+
+```bash
+curl http://127.0.0.1:45104/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer public" \
+  -d '{"model":"claude-haiku-5-5","max_tokens":32,
+       "messages":[{"role":"user","content":"say ok"}]}'
+```
+
+记账要按 Anthropic 的口径来：`usage.input_tokens` **只是没命中缓存的剩余部分**，
+总输入 = `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+（`cache_creation` 是写缓存，不算命中）。面板的"输入"与命中率用的就是这个总和 ——
+实测一条命中缓存的请求 `input=13 / cache_read=5411`，命中率 99.8%；直接拿
+`input_tokens` 当输入会算出 41623%。
+
+落点默认由 `OPENCODE_UPSTREAM` 推出（`openai/v1/chat/completions` →
+`anthropic/v1/messages`，provider 段和叶子都要换），可用
+`OPENCODE_UPSTREAM_MESSAGES` 覆盖；同主机共用连接池。
+
+`POST /v1/messages/count_tokens` 也一并转发（Claude Code 每轮都会先问一次上下文
+长度）。它不生成、不计费，所以**不进指标库** —— 否则面板会多出一堆 `prompt=0`
+的行，把速度和命中率的统计口径搅乱。
 
 ---
 

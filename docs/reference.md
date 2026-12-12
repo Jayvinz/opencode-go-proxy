@@ -248,7 +248,9 @@ Which surfaces are protected:
 | Path | Gated |
 |---|---|
 | `/v1/chat/completions` | yes |
-| `/v1/responses` | yes — one gate, both protocols |
+| `/v1/responses` | yes — one gate, all three protocols |
+| `/v1/messages` | yes |
+| `/v1/messages/count_tokens` | yes |
 | `/v1/models` | yes — otherwise the cached model list leaks |
 | `/api/*` (dashboard data) | yes |
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |

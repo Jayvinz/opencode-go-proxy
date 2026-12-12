@@ -210,6 +210,8 @@ the two differ by ~1.9× and mixing them would mislead.
 | `GET /api/export.csv?hours=24&key=` | CSV export |
 | `POST /v1/chat/completions` | the actual proxy (chat protocol) |
 | `POST /v1/responses` | same forwarding, OpenAI Responses protocol |
+| `POST /v1/messages` | same forwarding, Anthropic Messages protocol |
+| `POST /v1/messages/count_tokens` | context counting, forwarded, not accounted |
 | `GET /v1/models` | proxied model list |
 
 ### The Responses endpoint
@@ -245,6 +247,40 @@ dashboard row gets a `resp` marker), and `requests.protocol` records which
 protocol was used. The target defaults to the sibling path of
 `OPENCODE_UPSTREAM` — same host means a shared connection pool; override with
 `OPENCODE_UPSTREAM_RESPONSES=<url>`.
+
+### The Anthropic Messages endpoint
+
+Claude-family clients (Claude Code, the Anthropic SDKs) speak the Messages
+protocol. The same gateway implements it natively, so `POST /v1/messages`
+forwards the body to `.../anthropic/v1/messages` untouched: `system`, `tools`
+with `input_schema`, `thinking`, `tool_use` / `tool_result` are never
+translated.
+
+```bash
+curl http://127.0.0.1:45104/v1/messages \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer public" \
+  -d '{"model":"claude-haiku-5-5","max_tokens":32,
+       "messages":[{"role":"user","content":"say ok"}]}'
+```
+
+Accounting has to follow Anthropic's convention: `usage.input_tokens` is only
+the **uncached remainder**, so total input is
+`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+(`cache_creation` is a cache *write*, not a hit). The dashboard's "input" and
+hit rate use that sum — a measured cached request reports `input=13 /
+cache_read=5411`, i.e. a 99.8% hit rate; storing `input_tokens` as the prompt
+size would print 41623%.
+
+The target is derived from `OPENCODE_UPSTREAM`
+(`openai/v1/chat/completions` → `anthropic/v1/messages`; both the provider
+segment and the leaf change), overridable with `OPENCODE_UPSTREAM_MESSAGES`.
+Same host means a shared connection pool.
+
+`POST /v1/messages/count_tokens` is forwarded too — Claude Code asks for the
+context size every turn. It produces no tokens and costs nothing, so it stays
+**out of the metrics table**; recording it would fill the dashboard with
+`prompt=0` rows and distort the speed and hit-rate figures.
 
 ---
 

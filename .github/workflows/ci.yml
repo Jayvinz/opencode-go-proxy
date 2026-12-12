@@ -48,7 +48,8 @@ jobs:
             scripts/ci_logging.py scripts/ci_dotenv.py scripts/autostart.py \
             scripts/ci_port_busy.py scripts/ci_money_format.py \
             scripts/ci_cache_diag.py scripts/ci_key_pool.py \
-            scripts/ci_speed_metric.py scripts/ci_responses_protocol.py
+            scripts/ci_speed_metric.py scripts/ci_responses_protocol.py \
+            scripts/ci_messages_protocol.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -112,6 +113,15 @@ jobs:
       - name: Responses protocol endpoint
         shell: bash
         run: python scripts/ci_responses_protocol.py
+
+      # Same shape as the responses endpoint, but with a different trap: the
+      # path swaps the *provider segment* too (openai -> anthropic), and
+      # Anthropic's input_tokens excludes cache hits, so prompt accounting has
+      # to add cache_read + cache_creation back. Both failures are silent, so
+      # both are asserted.
+      - name: Messages protocol endpoint
+        shell: bash
+        run: python scripts/ci_messages_protocol.py
 
       - name: Downstream access-key gating
         shell: bash

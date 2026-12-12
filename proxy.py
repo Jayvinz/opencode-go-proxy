@@ -169,23 +169,63 @@ def _sibling_url(url: str, leaf: str) -> str:
         (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
 
 
+def _messages_url(url: str) -> str:
+    """把 chat 端点换成 Anthropic messages 端点。
+
+    chat 是 <prefix>/openai/v1/chat/completions, messages 是
+    <prefix>/anthropic/v1/messages —— 两处都变: provider 段 openai ->
+    anthropic, 叶子 chat/completions -> messages。只换叶子会得到
+    .../openai/v1/messages, 上游 404。
+
+    实测 .../go/v1/messages (省掉 provider) 也通, 但那是路由的巧合, 不能
+    依赖; 按 provider 段替换才是它的真实结构。
+    """
+    parts = urllib.parse.urlsplit(url)
+    path = parts.path.rstrip("/")
+    for suffix in ("/chat/completions", "/completions", "/messages"):
+        if path.endswith(suffix):
+            path = path[:-len(suffix)]
+            break
+    segs = path.split("/")
+    for i in range(len(segs) - 1, -1, -1):
+        if segs[i] == "openai":
+            segs[i] = "anthropic"
+            break
+    path = "/".join(segs).rstrip("/") + "/messages"
+    return urllib.parse.urlunsplit(
+        (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
 # 有些模型在上游是走 OpenAI Responses 协议实现的 (例如 subq-savant 系列)。
 # 它们的 chat/completions 是靠网关同协议转换出来的, 而那层转换会破坏
 # 工具结果的形状, 导致任何带 tool 历史的请求都 400。原生 responses 端点
 # 把这类请求原样交给上游, 绕开转换。
 UPSTREAM_RESPONSES = os.environ.get(
     "OPENCODE_UPSTREAM_RESPONSES", "") or _sibling_url(UPSTREAM, "responses")
+# Anthropic Messages 端点。Claude 系客户端 (Claude Code / 各类 SDK) 说的是
+# 这套协议, 上游同一个网关也有原生实现。
+UPSTREAM_MESSAGES = os.environ.get(
+    "OPENCODE_UPSTREAM_MESSAGES", "") or _messages_url(UPSTREAM)
 UA = "workbuddy-local-bridge/4.1"
 
-# 支持的两个下游端点 -> 协议名。协议名同时用于记账 (requests.protocol)
-# 和响应解析 (usage 字段与 SSE 事件在两种协议里完全不同)。
+# 支持的下游端点 -> 协议名。协议名同时用于记账 (requests.protocol)
+# 和响应解析 (usage 字段与 SSE 事件在三套协议里完全不同)。
 PROTO_CHAT = "chat"
 PROTO_RESPONSES = "responses"
+PROTO_MESSAGES = "messages"
 ENDPOINTS = {
     "/v1/chat/completions": PROTO_CHAT,
     "/chat/completions": PROTO_CHAT,
     "/v1/responses": PROTO_RESPONSES,
     "/responses": PROTO_RESPONSES,
+    "/v1/messages": PROTO_MESSAGES,
+    "/messages": PROTO_MESSAGES,
+}
+# Anthropic 的"数 token"端点。Claude 客户端每轮都会先调它, 但请求不生成、
+# 不计费、也没有 usage 结算 —— 单独转发, 不进指标库。
+COUNT_TOKENS_ENDPOINTS = {
+    "/v1/messages/count_tokens",
+    "/messages/count_tokens",
 }
 
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "metrics.db")
@@ -1387,6 +1427,107 @@ def _responses_view(body: dict) -> list:
     return out
 
 
+def _anthropic_parts(content):
+    """把 Anthropic 的 content (str 或 block 列表) 归一成 chat 风格的 parts。
+
+    为什么要转而不是原样塞: _scan_modalities / _msg_signature 认的是
+    image_url 那一套, 而 Anthropic 的图片是 {"type":"image","source":...}。
+    原样塞进去, 图片块在指纹里会被算成空 URL —— 两张不同的截图会被判成
+    同一条消息, 会话和缓存诊断都会串。
+    """
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        return []
+    out = []
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type") or ""
+        if t == "text":
+            out.append({"type": "text", "text": b.get("text") or ""})
+        elif t == "image":
+            src = b.get("source") or {}
+            url = src.get("url") or ""
+            if not url and src.get("data"):
+                url = "data:%s;base64,%s" % (
+                    src.get("media_type") or "image/png", src.get("data"))
+            out.append({"type": "image_url", "image_url": {"url": url}})
+        elif t in ("thinking", "redacted_thinking"):
+            # 与 responses 的 reasoning item 同理: 每轮都变且不可读
+            continue
+        else:
+            out.append({"type": "text", "text": json.dumps(
+                b, sort_keys=True, ensure_ascii=False)})
+    return out
+
+
+def _messages_view(body: dict) -> list:
+    """把 Anthropic Messages 请求投影成 chat 形状的消息列表。
+
+    和 _responses_view 一个用途: 复用会话识别、缓存诊断与模态统计。
+    tool_use / tool_result 必须分别映射成 assistant.tool_calls 与 tool 消息,
+    否则一轮工具回环在指纹里会看不出"上一轮调了什么"。
+    """
+    out = []
+    sysb = body.get("system")
+    if isinstance(sysb, str):
+        sys_text = sysb
+    else:
+        sys_text = "".join(p.get("text") or ""
+                           for p in _anthropic_parts(sysb))
+    if sys_text.strip():
+        out.append({"role": "system", "content": sys_text})
+
+    msgs = body.get("messages")
+    if not isinstance(msgs, list):
+        return out
+    for m in msgs:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role") or "user"
+        c = m.get("content")
+        if isinstance(c, str):
+            out.append({"role": role, "content": c})
+            continue
+        if not isinstance(c, list):
+            continue
+        parts, tool_calls, tool_results = [], [], []
+        for b in c:
+            if not isinstance(b, dict):
+                continue
+            t = b.get("type") or ""
+            if t == "tool_use":
+                tool_calls.append({
+                    "id": b.get("id") or "",
+                    "type": "function",
+                    "function": {"name": b.get("name") or "",
+                                 "arguments": json.dumps(
+                                     b.get("input") if b.get("input") is not None
+                                     else {}, sort_keys=True,
+                                     ensure_ascii=False)}})
+            elif t == "tool_result":
+                tool_results.append(b)
+            else:
+                parts.extend(_anthropic_parts([b]))
+        # 一条 user 消息里可以同时有多个 tool_result: 展开成多条 tool 消息,
+        # 与 chat 协议的形状一致 (一条 tool_calls 一个结果)。
+        for b in tool_results:
+            out.append({"role": "tool",
+                        "tool_call_id": b.get("tool_use_id") or "",
+                        "content": _anthropic_parts(b.get("content"))})
+        if tool_calls:
+            out.append({"role": "assistant",
+                        "content": parts or None, "tool_calls": tool_calls})
+        elif parts:
+            out.append({"role": role, "content": parts})
+        elif tool_results:
+            continue
+        else:
+            out.append({"role": role, "content": []})
+    return out
+
+
 def _msg_signature(m: dict, strip: bool) -> str:
     parts = [str(m.get("role", ""))]
     c = m.get("content")
@@ -1750,11 +1891,23 @@ class SessionRegistry:
         成本实测 (见 docs 注释): json.dumps 建键 0.69ms vs 直接算签名 7.26ms
         @172KB, 净收益 ~10x; 小消息收益更大。所以不设长度上限,
         只对超大单条消息 (>256KB, 多为 base64 图片) 退化为直接计算。
+
+        列表形态的 content 之前没有长度保护: 键是 json.dumps 的原文, 而
+        缓存会留 20000 条 —— 一张 500KB 的截图就是一条 500KB 的键, 图片多
+        的会话 (Claude Code 每轮都贴屏) 能把常驻内存顶到 GB 级。所以超过
+        64KB 的内容只把**摘要**放进键: 键的作用只是"稳定区分不同的消息",
+        用摘要区分得一样准, 而内存占用变成常数。
         """
         c = m.get("content")
         size = len(c) if isinstance(c, str) else 0
         if size > (256 << 10):
             return _msg_signature(m, self._strip)
+        if isinstance(c, str):
+            content_key = c
+        else:
+            content_key = json.dumps(c, sort_keys=True, ensure_ascii=False)
+            if len(content_key) > (64 << 10):
+                content_key = "sha:" + _sha(content_key, 32)
         # 键必须覆盖 _msg_signature 用到的全部字段, 否则 role+content 相同
         # 但 tool_calls/tool_call_id 不同的消息会被误判为同一条,
         # 导致会话 ID 串号 (用户此前指出过的碰撞问题会以另一种形式复现)。
@@ -1762,7 +1915,7 @@ class SessionRegistry:
         key = "\x1e".join((
             str(m.get("role", "")),
             str(size),
-            c if isinstance(c, str) else json.dumps(c, sort_keys=True, ensure_ascii=False),
+            content_key,
             json.dumps(tc, sort_keys=True, ensure_ascii=False) if tc else "",
             str(m.get("tool_call_id") or ""),
             str(m.get("name") or ""),
@@ -1948,6 +2101,19 @@ class UpstreamPool:
                 c.close()
             except Exception:
                 pass
+
+
+def _upstream_route(chat_url: str, chat_pool, url: str):
+    """给额外协议端点算 (pool, path)。
+
+    同 host:port -> 复用 chat 那个池, 带一个 path 覆盖; 不同主机 ->
+    单独开池。返回的 path 为 None 表示直接用池自己的 path。
+    """
+    a = urllib.parse.urlsplit(chat_url)
+    b = urllib.parse.urlsplit(url)
+    if (a.hostname, a.port) == (b.hostname, b.port):
+        return chat_pool, (b.path + (("?" + b.query) if b.query else ""))
+    return UpstreamPool(url), None
 
 
 # ================================================================ SQLite 存储
@@ -3449,7 +3615,7 @@ async function tick(){
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
         <td class="l dim" title="${esc(x.key_id||'')}">${esc(keyName(x.key_id))}</td>
-        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':''}</td>
+        <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':(x.protocol==='messages'?'<span class="pill mm" title="/v1/messages">msg</span>':'')}</td>
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
@@ -3513,12 +3679,11 @@ class Handler(BaseHTTPRequestHandler):
     store: Store | None = None
     catalog: ModelCatalog | None = None
     cache_diag: CacheDiag | None = None
-    # 响应协议端点。默认与 chat 端点同主机 (只是换了叶子路径),
-    # 这时 resp_pool 就是 pool 本身, 连接照旧复用; 只有主机不同
-    # 才会是另一个池。
+    # 协议 -> (连接池, path)。path 为 None 表示"用池自己的 path"。
+    # 额外端点默认与 chat 同主机 (只换 path), 因此共用一个连接池;
+    # 只有主机真的不同才会各自开池。
     pool = None
-    resp_pool = None
-    responses_path = None
+    route = {}
     debug = False
 
     def log_message(self, fmt, *a):
@@ -3745,6 +3910,61 @@ class Handler(BaseHTTPRequestHandler):
         if entry is None:
             return "", "", caller, pool.exhausted_message(), None, 503
         return entry.key, entry.kid, caller, "", entry, 0
+
+    def _count_tokens(self):
+        """POST /v1/messages/count_tokens: 原样转发, 不记账。
+
+        Claude Code 每轮都会先问一次上下文长度再决定要不要压缩。它走的是
+        Anthropic 的 /messages/count_tokens, 与 messages 同一个上游、同一
+        套 key。这里只做透明转发: 记进 requests 表会让面板多出一堆
+        prompt=0 的行, 把速度和命中率的统计口径搅乱。
+        """
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            body = json.loads(raw or b"{}")
+        except Exception as e:
+            self._err(400, f"invalid json: {e}", "invalid_request_error")
+            return
+        if not isinstance(body, dict):
+            self._err(400, "body must be a JSON object", "invalid_request_error")
+            return
+        body.pop("session_id", None)
+        body.pop("session", None)
+
+        sid, _ = self.registry.resolve(
+            self.registry.build_sig(_messages_view(body)),
+            str(body.get("model") or ""))
+        up_key, _kid, _caller, key_err, _entry, key_status =             self._acquire_upstream(sid)
+        if not up_key:
+            self._err(key_status or 401, key_err,
+                      "authentication_error" if key_status == 401
+                      else "no_key_available")
+            return
+
+        pool, base = self.route.get(PROTO_MESSAGES) or (self.pool, None)
+        target = (base or pool.path).rstrip("/") + "/count_tokens"
+        headers = {
+            "Authorization": f"Bearer {up_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+            "User-Agent": UA,
+            "x-opencode-session": sid,
+        }
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        resp, conn, _acq, _reused, err = self._send_upstream(
+            payload, headers, pool, target)
+        if resp is None:
+            self._err(502, f"upstream unreachable: {err}")
+            return
+        try:
+            status = resp.status
+            ctype = resp.headers.get("Content-Type", "application/json")
+            data = resp.read()
+        finally:
+            pool.release(conn, ok=True)
+        self._send(status, data, ctype or "application/json")
 
     def _key_panel(self, hours: float) -> dict:
         """key 状态 + 用量, 面板 /api/keys 的数据源。
@@ -4035,6 +4255,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": n > 0, "count": n, "error": self.catalog.last_error})
             return
 
+        # Anthropic 客户端 (Claude Code 每轮都调) 会先问一次上下文长度。
+        # 它不是生成、不计费、也没有 usage 结算, 单独转发、不记账 —— 否则
+        # 面板会被一堆 prompt=0 的行污染, 速度和命中率的统计口径全乱。
+        if path in COUNT_TOKENS_ENDPOINTS:
+            self._count_tokens()
+            return
+
         proto = ENDPOINTS.get(path)
         if proto is None:
             self._err(404, "not found")
@@ -4061,11 +4288,16 @@ class Handler(BaseHTTPRequestHandler):
         override = body.pop("session_id", None) or body.pop("session", None)
         stream = bool(body.get("stream"))
         model = str(body.get("model") or "")
-        # 两套协议共用下面所有逻辑 (会话识别 / 缓存诊断 / 模态统计 / 记账),
-        # 差异只在这一行: responses 没有 messages, 把它的 input 投影成
-        # chat 形状。投影是确定性的, 所以同一段历史两轮之间指纹稳定。
-        view = (body.get("messages") if proto == PROTO_CHAT
-                else _responses_view(body))
+        # 三套协议共用下面所有逻辑 (会话识别 / 缓存诊断 / 模态统计 / 记账),
+        # 差异只在这一行: responses 用 input[], messages 用 Anthropic 的
+        # content block[], 都把它们的投影成 chat 形状。投影是确定性的,
+        # 所以同一段历史两轮之间指纹稳定。
+        if proto == PROTO_CHAT:
+            view = body.get("messages")
+        elif proto == PROTO_RESPONSES:
+            view = _responses_view(body)
+        else:
+            view = _messages_view(body)
         mod = _scan_modalities(view)
 
         if isinstance(override, str) and override.strip():
@@ -4156,12 +4388,10 @@ class Handler(BaseHTTPRequestHandler):
         was_reused = False
         detail = b"{}"
         attempt = 0
-        # 两种协议可能落在不同上游主机上 (默认是同一台的兄弟路径)。
+        # 三套协议可能落在不同上游主机上 (默认是同一台的兄弟路径)。
         # 同主机时两者共用同一个连接池: HTTP/1.1 的复用只认 host:port,
         # 一条连接可以先后发不同 path, 没必要为另一个路径重开 TLS。
-        up_pool = self.pool if proto == PROTO_CHAT else (self.resp_pool
-                                                         or self.pool)
-        up_path = self.responses_path if proto == PROTO_RESPONSES else None
+        up_pool, up_path = self.route.get(proto) or (self.pool, None)
         while True:
             attempt += 1
             if key_entry is not None:
@@ -4376,6 +4606,19 @@ def _usage_from_obj(d: dict, proto: str = PROTO_CHAT) -> dict:
         pdet = u.get("input_tokens_details") or {}
         cdet = u.get("output_tokens_details") or {}
         ptok, otok = u.get("input_tokens"), u.get("output_tokens")
+    elif proto == PROTO_MESSAGES:
+        # Anthropic 口径: input_tokens 只是"没命中缓存的剩余部分",
+        # 总输入 = input + cache_read + cache_creation。直接拿 input_tokens
+        # 当 prompt 会让命中率算成几万个百分点 (实测 cache_read=5411 /
+        # input=13 -> 41623%)。cache_read 才是"命中", cache_creation 是
+        # "写缓存", 不算命中。
+        pdet = {"cached_tokens": u.get("cache_read_input_tokens") or 0}
+        cdet = {"reasoning_tokens":
+                (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0}
+        ptok = ((u.get("input_tokens") or 0)
+                + (u.get("cache_read_input_tokens") or 0)
+                + (u.get("cache_creation_input_tokens") or 0))
+        otok = u.get("output_tokens")
     else:
         pdet = u.get("prompt_tokens_details") or {}
         cdet = u.get("completion_tokens_details") or {}
@@ -4425,6 +4668,17 @@ def _sse_has_content(line: bytes, proto: str = PROTO_CHAT) -> bool:
         d = json.loads(payload)
     except Exception:
         return False
+    if proto == PROTO_MESSAGES:
+        t = d.get("type") or ""
+        if t == "content_block_delta":
+            # 与 chat 的 reasoning_content 口径一致: 思考流也算首字。
+            return (d.get("delta") or {}).get("type") in (
+                "text_delta", "input_json_delta", "thinking_delta")
+        if t == "content_block_start":
+            # thinking 块的 start 早于任何可见内容, 不算首字。
+            return (d.get("content_block") or {}).get("type") in ("text",
+                                                                  "tool_use")
+        return False
     if proto == PROTO_RESPONSES:
         t = d.get("type") or ""
         if t in _RESP_FIRST_EVENTS:
@@ -4456,6 +4710,17 @@ def _scan_usage(tail: bytes, proto: str = PROTO_CHAT) -> dict:
         try:
             d = json.loads(payload)
         except Exception:
+            continue
+        if proto == PROTO_MESSAGES:
+            # 用量分两处: message_start 的 message.usage 只有 token,
+            # message_delta 的 usage 才是完整那份 (含 cost / opencode 块)。
+            # 从尾部倒着找, 先命中的就是 message_delta。
+            u = d.get("usage")
+            if isinstance(u, dict) and u:
+                return _usage_from_obj({"usage": u}, proto)
+            mu = (d.get("message") or {}).get("usage")
+            if isinstance(mu, dict) and mu:
+                return _usage_from_obj({"usage": mu}, proto)
             continue
         if proto == PROTO_RESPONSES:
             # responses 的用量挂在事件里: 终止帧形如
@@ -4638,18 +4903,12 @@ def main():
     Handler.store = store
     Handler.catalog = catalog
     Handler.pool = UpstreamPool(UPSTREAM)
-    # 响应协议端点 (POST /v1/responses) 的落点。默认是 chat 端点的兄弟
-    # 路径, 同一台主机 —— 于是连接池可以共用, 只换 path。显式配了另一个
-    # 主机才会多开一个池。
-    _u_chat = urllib.parse.urlsplit(UPSTREAM)
-    _u_resp = urllib.parse.urlsplit(UPSTREAM_RESPONSES)
-    if (_u_chat.hostname, _u_chat.port) == (_u_resp.hostname, _u_resp.port):
-        Handler.resp_pool = Handler.pool
-        Handler.responses_path = _u_resp.path + (
-            ("?" + _u_resp.query) if _u_resp.query else "")
-    else:
-        Handler.resp_pool = UpstreamPool(UPSTREAM_RESPONSES)
-        Handler.responses_path = None
+    # 三个端点各自落到哪个上游地址。额外协议默认与 chat 同主机、只换
+    # path —— 连接池可以共用 (HTTP/1.1 的复用只认 host:port)。
+    Handler.route = {PROTO_CHAT: (Handler.pool, None)}
+    for _proto, _url in ((PROTO_RESPONSES, UPSTREAM_RESPONSES),
+                         (PROTO_MESSAGES, UPSTREAM_MESSAGES)):
+        Handler.route[_proto] = _upstream_route(UPSTREAM, Handler.pool, _url)
     Handler.cache_diag = CacheDiag()
     Handler.registry = cls(max_entries=args.max_sessions, strip=not args.no_strip)
 
@@ -4741,6 +5000,8 @@ def main():
         f"[proxy] 模型地址 {shown}/v1/chat/completions",
         f"[proxy] 响应端点 "
         f"{shown}/v1/responses  -> {UPSTREAM_RESPONSES}",
+        f"[proxy] 消息端点 "
+        f"{shown}/v1/messages   -> {UPSTREAM_MESSAGES}",
         f"[proxy] 日志     {args.log_mode} -> {log_desc}",
         f"[proxy] 缓存诊断 已开启"
         + ("  (debug: 含逐阶段耗时)" if args.log_mode == "debug" else ""),
