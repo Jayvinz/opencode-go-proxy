@@ -221,6 +221,63 @@ def test_wiring():
           "conv is the default mode")
 
 
+def test_match_len_survives_restart():
+    """A restart must still be able to say "the prefix is intact".
+
+    The sid survives on its own (it is a pure function of the header), but
+    match_len used to drop to 0 on the first turn after a restart, because the
+    comparison baseline lived only in memory. That 0 is ambiguous: it reads
+    the same whether the history was rewritten or merely sat idle long enough
+    for the upstream TTL to expire. Real case 12-12 23:09 -- 485 turns in,
+    reported as "前缀匹配 0 条". So the rolling digest of the history is
+    persisted per sid, and a restarted process recovers it.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        db = str(pathlib.Path(td) / "conv.db")
+        st = proxy.Store(db)
+        try:
+            a = proxy.ConvRegistry(spool=st)
+            sid0, mlen0 = a.resolve(a.build_sig(HIST), "model-a", CONV)
+            check(mlen0 == 0, "first sight has nothing to match yet")
+            longer = HIST + [msg("user", "q2"), msg("assistant", "a2")]
+            sid1, mlen1 = a.resolve(a.build_sig(longer), "model-a", CONV)
+            check(mlen1 == len(HIST), "in-process matching still exact (%d)" % mlen1)
+            st.flush(True)      # force: 阈值内 flush() 会直接返回
+
+            # 重启: 新连接 + 新 registry, 同一份库
+            st2 = proxy.Store(db)
+            try:
+                b = proxy.ConvRegistry(spool=st2)
+                third = longer + [msg("user", "q3"), msg("assistant", "a3")]
+                sid2, mlen2 = b.resolve(b.build_sig(third), "model-a", CONV)
+                check(sid0 == sid1 == sid2, "the namespace survives the restart")
+                check(mlen2 >= len(HIST),
+                      "match_len is recovered from the db, not 0 (%d)" % mlen2)
+                check(mlen2 <= len(third),
+                      "and it never reports more messages than were sent")
+
+                # 历史头被改写 -> 必须报 0, 而且要把新基线换上去
+                edited = [dict(third[0], content="you are a different assistant")] + third[1:]
+                _sid3, mlen3 = b.resolve(b.build_sig(edited), "model-a", CONV)
+                check(mlen3 == 0,
+                      "a rewritten head reports 0, never a fake match (%d)" % mlen3)
+                st2.flush(True)
+                st3 = proxy.Store(db)
+                try:
+                    c = proxy.ConvRegistry(spool=st3)
+                    sid4, mlen4 = c.resolve(c.build_sig(edited), "model-a", CONV)
+                    check(sid4 == sid0, "the namespace still survives")
+                    check(mlen4 >= len(HIST),
+                          "the rebuilt baseline is what the next restart sees (%d)" % mlen4)
+                finally:
+                    st3.close()
+            finally:
+                st2.close()
+        finally:
+            st.close()
+
+
 def main():
     for fn in (test_affinity_parsing,
                test_affinity_ignores_parent,
@@ -233,6 +290,7 @@ def main():
                test_fallback_without_header,
                test_prefix_mode_ignores_affinity,
                test_registry_still_tracks_records,
+               test_match_len_survives_restart,
                test_wiring):
         fn()
         print()

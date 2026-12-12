@@ -405,6 +405,72 @@ def _run_node_tps(js, vals):
         return None
 
 
+# ---------------------------------------------------------------------------
+# 13. A restarted process has no in-memory baseline. Calling that turn a "first
+#     turn" is not just cosmetic when the cache is actually warm-and-gone:
+#     real case (12-12 23:09, rid=48215c8aa0) was turn 485 of a live 256k
+#     conversation, idle for 45 minutes, 1,664 cached of 255,662 (0.7%). List
+#     price $0.0383 against $0.00092 for the same conversation's normal turns --
+#     41x -- and the verdict shown was "首轮 (无可复用前缀, miss 正常)".
+#
+#     Two things were wrong: it is not a first turn (the database has 484 rows
+#     for that sid), and "miss is normal" is the opposite of actionable. With
+#     the previous turn looked up in the database it reads as `idle`, which is
+#     the same class as `compact`: physics, not damage.
+# ---------------------------------------------------------------------------
+def test_idle_expiry_is_its_own_class():
+    print("restart + long idle reads as `idle`, not `first turn`")
+    import time as _t
+    now = _t.time()
+    hist = _hist(485, "idle")
+
+    diag = CacheDiag()
+    diag.attach_prev_lookup(lambda sid: {"ts": now - 45 * 60, "prompt": 255662,
+                                         "cached": 249216, "agent": "main"})
+    d = diag.compare("ses_idle45", diag.raw_sig(hist), hist, "deepseek-v4.1-flash")
+    check(d["first_turn"] is False,
+          "a sid with 484 rows in the db is not a first turn")
+    check(d.get("idle_min") is not None and 44 < d["idle_min"] < 46,
+          "idle minutes are computed from the previous row (%r)" % d.get("idle_min"))
+    r = finish(diag, d, 255662, 1664)
+    check("空闲" in r["verdict"] and "过期" in r["verdict"],
+          "verdict should name the idle expiry (got %r)" % r["verdict"])
+    check(not is_alarm(r["verdict"]),
+          "idle expiry is physics, not damage (got %r)" % r["verdict"])
+    check(r.get("prev_cached") == 249216,
+          "the previous hit count comes from the db (%r)" % r.get("prev_cached"))
+
+    # 缓存还在: 同样丢了基线, 但绝不能报"破坏"/"首轮", 也不该报警
+    diag2 = CacheDiag()
+    diag2.attach_prev_lookup(lambda sid: {"ts": now - 20 * 60, "prompt": 100000,
+                                          "cached": 99000, "agent": "main"})
+    d2 = diag2.compare("ses_idle20", diag2.raw_sig(hist), hist, "m")
+    r2 = finish(diag2, d2, 100500, 99500)
+    check(d2["first_turn"] is False, "not a first turn either")
+    check(not is_alarm(r2["verdict"]),
+          "an intact prefix must not alarm (got %r)" % r2["verdict"])
+    check("基线丢失" in r2["verdict"],
+          "and it should say the baseline was lost (got %r)" % r2["verdict"])
+
+    # 库里也没有 -> 真首轮, 行为与改动前完全一致
+    diag3 = CacheDiag()
+    diag3.attach_prev_lookup(lambda sid: None)
+    tiny = _hist(3)
+    d3 = diag3.compare("ses_brandnew", diag3.raw_sig(tiny), tiny, "m")
+    check(d3["first_turn"] is True, "a genuinely new conversation stays a first turn")
+    r3 = finish(diag3, d3, 1200, 0)
+    check("首轮" in r3["verdict"], "and keeps the 首轮 wording (got %r)" % r3["verdict"])
+
+    # 回调炸了也不能影响诊断本身
+    diag4 = CacheDiag()
+
+    def boom(_sid):
+        raise RuntimeError("db gone")
+    diag4.attach_prev_lookup(boom)
+    r4 = finish(diag4, diag4.compare("ses_boom", diag4.raw_sig(tiny), tiny, "m"), 1200, 0)
+    check(r4["verdict"] != "", "a failing lookup degrades to the old behaviour")
+
+
 def main():
     for fn in (test_new_conversation_not_flagged,
                test_no_borrowed_cached,
@@ -416,6 +482,7 @@ def main():
                test_inplace_compaction_is_its_own_class,
                test_compaction_marker_detection,
                test_partial_loss_is_not_called_full_price,
+               test_idle_expiry_is_its_own_class,
                test_short_gen_no_speed,
                test_dashboard_hides_impossible_tps):
         fn()

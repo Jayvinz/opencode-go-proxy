@@ -91,7 +91,7 @@ def parse_log(path: pathlib.Path, year: int):
             if not m:
                 continue
             day, hms, tag, sid, hit, prompt, cached, msgs, prev, rest = m.groups()
-            if tag not in ("ok", "init", "MISS!", "back", "compact"):
+            if tag not in ("ok", "init", "MISS!", "back", "compact", "idle"):
                 continue
             cause, at, changed = classify(rest)
             rows.append({
@@ -150,13 +150,22 @@ def report(rows, aborts, top: int, total_allw: float = 0.0):
     # 的前缀被改写。压缩点之前 (通常是那一大块 system prompt) 仍然命中,
     # 之后全部重算 —— 内容真的变了, 不是缓存被破坏, 也不该算 MISS。
     compacts = [x for x in rows if x["tag"] == "compact"]
+    # 空闲过期: 内容与键都没变, 是上游 prompt cache 的 TTL 到了。这类必然
+    # 全价重算, 但没有任何一行代码需要改 —— 单列一类, 免得混进 MISS 账
+    # 让"缓存被破坏"的真问题被稀释。
+    idles = [x for x in rows if x["tag"] == "idle"]
 
     print("=== 总量 ===")
     print("轮次 %d   MISS %d (%.1f%%)   回退/截断 %d 次   原地压缩 %d 次   "
-          "499 中断 %d 次"
+          "空闲过期 %d 次   499 中断 %d 次"
           % (len(rows), len(misses),
              100.0 * len(misses) / max(1, len(rows)), len(rewinds),
-             len(compacts), len(aborts)))
+             len(compacts), len(idles), len(aborts)))
+    if idles:
+        print("空闲过期重算 %.1fM token (命中 %.1fM), 合计额度 $%.4f"
+              % (sum(x["wasted"] for x in idles) / 1e6,
+                 sum(x["cached"] for x in idles) / 1e6,
+                 sum(x["allowance"] or 0 for x in idles)))
     if compacts:
         print("原地压缩重算 %.1fM token (命中 %.1fM), 合计额度 $%.4f"
               % (sum(x["wasted"] for x in compacts) / 1e6,

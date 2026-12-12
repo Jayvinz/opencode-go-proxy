@@ -233,8 +233,16 @@ whether the metrics database already has a row for that sid (so a restart does
 not relabel live conversations as new), while `回退` and `压缩` come from the
 cache diagnostic's prefix comparison (compaction is recognised by the
 `compact-summary` marker on the diverging message). The CSV export carries
-`Agent` / first / rollback / compacted columns, and the copied text carries a
-single `来源` (source) line.
+`Agent` / first / rollback / compacted / idle-minutes columns, and the copied
+text carries a single `来源` (source) line.
+
+A fourth badge, **`闲 45m` (idle)**, marks a turn that came back after a long
+pause. The diagnostic has no in-memory baseline for it (the process restarted,
+or the session fell out of the LRU), so it looks the previous turn up in the
+metrics database and compares the two. Without that lookup the turn would be
+labelled `首` — a live conversation with 485 turns reported as brand new — and
+the real explanation (the upstream TTL expired, see [Prompt
+caching](#prompt-caching)) would be invisible.
 
 ---
 
@@ -386,6 +394,24 @@ Other measured facts:
   for the newly appended tokens (typically 500–3000).
 - The first turn of any conversation is always a full-price miss. That's
   unavoidable.
+- **The upstream cache has a TTL measured in minutes.** Leave a conversation
+  idle for a while and the cache is gone — same content, same key, but the
+  upstream dropped the blocks. Over 5078 requests on 2026-12-12 the cliff was
+  sharp:
+
+  | Idle time | Next turn's hit rate |
+  |---|---|
+  | ≤ 32 min | 95%–99.8% (31.8 min and 32.3 min were still 95.9% / 95.7%) |
+  | ≥ 45 min | 0.7%–7.7% (45 min 0.7%, 82 min 0%, 86 min 7.7%) |
+
+  The 45-minute case: `prompt 255,662 / cached 1,664`, list price `$0.0383`
+  against `$0.00092` for a normal turn in the same conversation — **41× more
+  expensive**. The very next turn, 22 seconds later, was back at 99.8%: that
+  one full prefill had re-warmed the cache.
+
+  Keepalive is not worth it: holding a 255k prefix alive means sending a cache
+  read every 10 minutes, billed at the cached rate forever, which costs more
+  than the occasional full-price turn — and the TTL lives upstream anyway.
 
 ### What this proxy does about it
 
@@ -405,6 +431,7 @@ What it does instead:
 
 ```
 [CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
+[CACHE] idle  sid=ses_d26edaaa4700 hit=  0.7% prompt=255662 cached=1664 msgs=485(-) | idle 45.0 min -> upstream cache expired (prev hit 249216, now 1664)
 [CACHE] back  sid=ses_d26edaaa4700 hit= 57.8% prompt=66183 cached=38272 msgs=3(359) | conversation rewound (359->3)
 [CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
                diverged@0 role=system 'Current time 20:15:33 ...' [sid changed] | cache went from N to 0 -> prefix broken
@@ -417,6 +444,7 @@ What it does instead:
 | `ok` | cache reused |
 | `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `audit_cache_miss.py` counts it separately |
 | `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `audit_cache_miss.py` counts it separately |
+| `idle` | idle expiry: the previous turn was tens of minutes ago; content and key are unchanged and the upstream simply dropped the cache. Only computable by looking the previous turn up in the database after a restart or an evicted baseline — without it the turn gets filed as "first turn" or "prefix broken", drowning the real problems. Shown as `闲 45m` on the dashboard, `空闲min` in the CSV; `audit_cache_miss.py` counts it separately |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
 ---

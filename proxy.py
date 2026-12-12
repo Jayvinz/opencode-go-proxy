@@ -1746,6 +1746,10 @@ class CacheDiag:
         self.events: list[dict] = []
         self.max_events = 500
         self._raw: SessionRegistry | None = None
+        # 回查库内上一轮 (sid -> {ts, prompt, cached, agent})。没有它的话,
+        # 进程重启/基线淘汰之后的第一条请求只能报"首轮", 而它往往明明是
+        # 第 485 轮, 真实原因是空闲太久上游缓存过期。
+        self._prev_lookup = None
 
     def raw_sig(self, messages) -> tuple:
         """原始字节指纹 (不做时间归一化)。
@@ -1768,6 +1772,13 @@ class CacheDiag:
             c = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
         c = (c or "").replace("\n", " ").strip()
         return c[:n] + ("…" if len(c) > n else "")
+
+    def attach_prev_lookup(self, fn):
+        """注入"查库内上一轮"的回调: fn(sid) -> {ts, prompt, cached, agent}。
+
+        只读, 不参与定键; 查不到 (新会话 / 库异常) 就当没有。
+        """
+        self._prev_lookup = fn
 
     def compare(self, sid: str, sig: tuple, msgs: list, model: str) -> dict:
         """找出与本次请求共享最长前缀的历史轮次, 与它比对。
@@ -1861,6 +1872,17 @@ class CacheDiag:
             # 基准 (候选都是过了 _trust 门槛的), 否则本轮就是首轮。
             same_conv = prev_sig is not None
 
+            # 内存里没有基线 (刚重启, 或该会话的基线被淘汰), 但库里还有它
+            # 上一轮的记录。不查的话只能报"首轮", 于是 12-12 23:09 那条
+            # "第 485 轮、空闲 45 分钟后缓存过期、单价贵 41 倍"会被写成
+            # "首轮, miss 正常"——结论对不上, 而且 0 条匹配也跟着失去意义。
+            prev_db = None
+            if not same_conv and self._prev_lookup is not None:
+                try:
+                    prev_db = self._prev_lookup(sid)
+                except Exception:
+                    prev_db = None
+
             d = {"sid": sid, "model": model, "msgs": len(sig),
                  "prev_msgs": len(prev_sig) if prev_sig is not None else None,
                  "first_turn": not same_conv,
@@ -1872,6 +1894,17 @@ class CacheDiag:
                  "diverge_at": None, "diverge_reason": "", "diverge_text": "",
                  "model_switched": bool(prev_meta.get("model")
                                         and prev_meta["model"] != model)}
+            if prev_db:
+                # 这个会话在库里有过记录 —— 不管内存记不记得, 它都不是首轮。
+                # 顺手把"空了多久"算出来, 那是判断上游缓存是否过期的唯一依据。
+                d["first_turn"] = False
+                d["prev_from_db"] = True
+                d["db_prev_cached"] = prev_db.get("cached") or 0
+                try:
+                    d["idle_min"] = max(
+                        0.0, (time.time() - float(prev_db.get("ts") or 0)) / 60.0)
+                except (TypeError, ValueError):
+                    d["idle_min"] = None
             if prev_sig is not None:
                 k = chosen_k
                 d["kept"] = k
@@ -1944,6 +1977,9 @@ class CacheDiag:
                 base = d.get("base_sid")
                 if base and d.get("same_conversation"):
                     prev_c = self._last_meta.get(base, {}).get("cached")
+        # 内存里没有 (重启/淘汰), 但库里查到了上一条 —— 用它, 别浪费。
+        if prev_c is None and d.get("prev_from_db"):
+            prev_c = d.get("db_prev_cached")
         d["prev_cached"] = prev_c
         # 结论。顺序很重要: 先排除"物理上不可能命中"的情形,
         # 剩下的 cached==0 才是真的异常。
@@ -1972,6 +2008,19 @@ class CacheDiag:
                                 "压缩点之前也未能命中, 整段重算")
         elif p <= 1024 and c == 0:
             d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
+        elif (d.get("prev_from_db") and prev_c and prev_c >= 1024
+              and c < prev_c * 0.9):
+            # 内存基线丢了, 库里上一轮还命中一大截, 本轮却几乎清零。
+            # 上游 prompt cache 有 TTL: 12-12 实测 32 分钟内续轮仍 95%+,
+            # 45 分钟就掉到 0.7%, 82 分钟 0% —— 这是物理规律, 不是前缀被
+            # 改写, 也不是我们的键出了问题。单列一类, 免得跟真故障混账。
+            d["idle"] = True
+            d["verdict"] = (f"空闲 {d.get('idle_min') or 0:.1f} 分钟后上游缓存过期 "
+                            f"(上轮命中 {prev_c}, 本轮 {c})")
+        elif d.get("prev_from_db") and prev_c:
+            # 同样丢了基线, 但缓存还在 —— 这时候不该报警, 也不该说"首轮"。
+            d["verdict"] = (f"基线丢失但命中未降 (空闲 {d.get('idle_min') or 0:.1f} 分钟): "
+                            f"前缀仍被复用")
         elif c == 0 and prev_c is None:
             d["verdict"] = "持续 miss (无可比上轮)"
         elif c == 0 and prev_c:
@@ -2052,12 +2101,20 @@ class SessionRegistry:
         # (实际是 Store)。没有它也能正常工作, 只是重启后认不回会话。
         self._spool = spool
         self._durable: dict[str, tuple[str, int]] = {}
+        # conv 模式专用: sid -> (消息条数, 那条前缀链的滚动摘要)。
+        # 与 _durable 方向相反 (这里是 sid 正查), 所以单独一份。
+        self._conv_durable: dict[str, tuple[int, str]] = {}
         if spool is not None:
             try:
                 for sid, n, dig in spool.load_session_prefix():
                     self._durable[dig] = (sid, int(n))
             except Exception as e:      # 恢复失败只能退化成"重启就忘", 不能挡启动
                 sys.stderr.write(f"[proxy] 会话前缀恢复失败, 忽略: {e}\n")
+            try:
+                for sid, n, dig in spool.load_conv_prefix():
+                    self._conv_durable[sid] = (int(n), dig)
+            except Exception as e:
+                sys.stderr.write(f"[proxy] conv 会话摘要恢复失败, 忽略: {e}\n")
         # 增量指纹缓存: 每轮请求都重算整段历史是纯 CPU 浪费,
         # 而历史前缀在绝大多数轮次里是不变的。
         # 实测 100 条 / 458KB 的对话, 全量 19ms vs 增量 0.19ms (100x)。
@@ -2226,6 +2283,67 @@ class SessionRegistry:
             except Exception as e:
                 sys.stderr.write(f"[proxy] 会话前缀落盘失败: {e}\n")
 
+    # ---- conv 模式的历史摘要 (跨重启算 match 用) ----
+
+    # 攒够这么多条消息才重算一次全量摘要。每轮都算的话, 500 条的长会话
+    # 就是每请求 500 次 sha256 —— 单次 ~1µs, 虽不致命, 但这段 CPU 在 GIL
+    # 下会直接吃掉并发, 而它的产出只在"重启后"才被用到, 不值得每轮付。
+    CONV_SAVE_STEP = 16
+
+    def _chain(self, sig: tuple, upto: int | None = None) -> str:
+        """前缀链摘要 H(k): 只有前 k 条逐条相同才相等。"""
+        n = len(sig) if upto is None else min(upto, len(sig))
+        dig = ""
+        for i in range(n):
+            dig = _chain_step(dig, sig[i])
+        return dig
+
+    def _conv_match(self, sid: str, sig: tuple) -> tuple[int, bool]:
+        """用库里的摘要验证"这段历史还是上一轮那段吗"。
+
+        返回 (匹配条数, 库里基线是否已失效)。第二个值决定要不要立刻重建
+        基线: 前缀真被改写了就必须马上换掉旧摘要, 否则下一次重启还会拿它
+        误判; 只是攒得不够多则不必算。
+        """
+        st = self._conv_durable.get(sid)
+        if not st:
+            return 0, False
+        n, dig = st
+        # n > len(sig): 本轮历史比上次记录的短 (会话回退过), 那条摘要对应
+        # 更长的历史, 在这里验证不了 —— 报 0 并重建基线。
+        if n < 2 or n > len(sig):
+            return 0, True
+        return (n, False) if self._chain(sig, n) == dig else (0, True)
+
+    def _conv_touch(self, sid: str, sig: tuple, stale: bool):
+        """维护 sid -> 最新历史摘要。"""
+        n = len(sig)
+        if n < 2:
+            return
+        st = self._conv_durable.get(sid)
+        if st is not None and not stale:
+            sn = st[0]
+            # 没变, 或者只涨了几条 (还没攒到 CONV_SAVE_STEP) —— 不重算。
+            # 变短 (会话回退) 必须重算: 旧摘要对应的是更长的那版历史,
+            # 留着它只会让下一次重启拿错参照物。
+            if n == sn or (n > sn and n - sn < self.CONV_SAVE_STEP):
+                return
+        self._conv_save(sid, n, self._chain(sig, n))
+
+    def _conv_save(self, sid: str, n: int, dig: str):
+        self._conv_durable[sid] = (n, dig)
+        while len(self._conv_durable) > 8192:      # 内存副本也要有界
+            self._conv_durable.pop(next(iter(self._conv_durable)))
+        if self._spool is None:
+            return
+        save = getattr(self._spool, "save_conv_prefix", None)
+        if save is None:
+            return
+        try:
+            save(sid, n, dig)
+        except Exception as e:
+            sys.stderr.write(f"[proxy] conv 会话摘要落盘失败: {e}\n")
+
     def _reindex(self):
         """重建首消息 -> 位置列表。记录数 <= max(默认1024), 重建成本可忽略。"""
         b: dict[str, list[int]] = {}
@@ -2264,6 +2382,9 @@ class ConvRegistry(SessionRegistry):
 
     前缀匹配照旧跑: 它不再决定 sid, 但 match_len 是面板与诊断的口径。
     因此 new_sessions / reused 在模式下是"记录级"计数, 不等于命名空间数。
+    摘要另存一份 (conv_prefix 表), 于是重启之后 match_len 仍然算得出来 ——
+    否则每次重启后的第一条请求都会写"前缀匹配 0 条", 而 0 条既可能是历史
+    被改写, 也可能只是空闲太久, 两者靠同一个 0 分不开。
     """
 
     def resolve(self, sig: tuple, model: str = "",
@@ -2272,9 +2393,19 @@ class ConvRegistry(SessionRegistry):
             # 没带这个头的客户端 (原生 opencode / curl / 测试): 走指纹前缀,
             # 并且**保持落盘** —— 这样它们重启后也能把同一个会话说回来。
             return super().resolve(sig, model, affinity)
-        # 键由 header 决定, 重启本来就不变, 落盘没有意义, 省掉这次写库。
+        # 键由 header 决定, 重启本来就不变, 所以**身份**不需要落盘
+        # (persist=False 关掉的是 session_prefix 那一次写库)。
+        # 落下的是另一份东西: 上一轮的历史摘要, 见 _conv_touch。
         _base_sid, mlen = super().resolve(sig, model, affinity, persist=False)
-        return "ses_" + _sha("conv:" + affinity, 32), mlen
+        sid = "ses_" + _sha("conv:" + affinity, 32)
+        # 重启后内存基线为空, mlen 必然是 0 —— 但 0 条是个有歧义的信号:
+        # 可能是历史被原地改写, 也可能只是空闲太久、上游缓存过期。
+        # 库里存着上一轮的历史摘要, 拿它一验就能分开这两种情况。
+        stale = False
+        if mlen == 0 and sig:
+            mlen, stale = self._conv_match(sid, sig)
+        self._conv_touch(sid, sig, stale)
+        return sid, mlen
 
 
 class FirstUserRegistry(SessionRegistry):
@@ -2441,7 +2572,11 @@ CREATE TABLE IF NOT EXISTS requests (
   truncated      INTEGER DEFAULT 0,
   -- 客户端原地压缩: 历史被一条 compact-summary 摘要替换, 但会话 id 没变,
   -- 于是同一命名空间里的前缀被改写。压缩点之前的部分仍然命中。
-  compressed     INTEGER DEFAULT 0
+  compressed     INTEGER DEFAULT 0,
+  -- 与服务端上一轮之间的空闲分钟数。只在"内存里没有可比基线"时回查
+  -- 库内上一条才有值, 平时为 0。上游 prompt cache 有 TTL, 空闲太久
+  -- 过期属于物理规律, 不该和"前缀被破坏"混在一张账上。
+  idle_min       REAL    DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
@@ -2456,6 +2591,22 @@ CREATE TABLE IF NOT EXISTS session_prefix (
   seen_ts  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sp_seen ON session_prefix(seen_ts DESC);
+-- conv 模式的会话摘要: 键由 X-Conversation-ID 决定, 重启不会变, 所以这里
+-- 存的不是身份而是**上一轮历史的滚动摘要** —— 只为重启后还能算出"前缀
+-- 匹配了多少条"。
+-- 没有它的话, 进程一重启 CacheDiag 的内存基线就空了, 面板上每条都会写成
+-- "前缀匹配 0 条", 而 0 条既可能是"空闲太久上游缓存过期", 也可能是"历史
+-- 真的被改写", 两者靠同一个 0 分不开。
+-- 与 session_prefix 分开建表, 不用 digest 当主键: 那张表靠"摘要 -> sid"
+-- 反查身份, 这里靠 sid 正查; 混在一张表里会让 content 派生 sid 与 conv sid
+-- 争同一个主键, 相同内容直接撞车。
+CREATE TABLE IF NOT EXISTS conv_prefix (
+  sid      TEXT PRIMARY KEY,
+  n        INTEGER NOT NULL,
+  digest   TEXT NOT NULL,
+  seen_ts  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cp_seen ON conv_prefix(seen_ts DESC);
 -- 注意: idx_req_key 不在这里建。老库的 requests 表还没有 key_id 列,
 -- SCHEMA 是先于 _migrate() 执行的, 在这里建索引会直接报 no such column,
 -- 整个启动就挂了。放到 _migrate() 补完列之后。
@@ -2511,6 +2662,7 @@ class Store:
         self._dirty = False
         self._dirty_since = 0.0
         self._sp_writes = 0
+        self._cp_writes = 0
         self._local = threading.local()
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -2590,6 +2742,67 @@ class Store:
                 except sqlite3.Error:
                     pass
 
+    # ---- conv 会话摘要: 重启后还能算出"前缀匹配了多少条" ----
+
+    def load_conv_prefix(self) -> list:
+        """捞回 conv 模式各会话的上一轮历史摘要。
+
+        conv 的 sid 是 header 的纯函数, 重启后身份不会变, 所以这份数据
+        不参与定键 —— 它只回答一个诊断问题: 这段历史还是原来那段吗?
+        """
+        with self._lock:
+            try:
+                return [(r["sid"], r["n"], r["digest"]) for r in self._conn.execute(
+                    "SELECT sid, n, digest FROM conv_prefix "
+                    "ORDER BY seen_ts DESC LIMIT 4096")]
+            except sqlite3.Error as e:
+                sys.stderr.write(f"[proxy] conv 会话摘要读取失败, 按空表继续: {e}\n")
+                return []
+
+    def save_conv_prefix(self, sid: str, n: int, digest: str):
+        """写回某个 conv 会话的最新历史摘要。
+
+        调用频率受 SessionRegistry.CONV_SAVE_STEP 约束: 每涨 16 条消息才写
+        一次, 不是每轮都写。一轮 500 条的长会话总共十几次写。
+        """
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO conv_prefix(sid, n, digest, seen_ts) "
+                    "VALUES(?,?,?,?)", (sid, n, digest, time.time()))
+                self._mark_dirty()
+            except sqlite3.Error as e:
+                sys.stderr.write(f"[proxy] conv 会话摘要写入失败: {e}\n")
+                return
+            self._cp_writes += 1
+            if self._cp_writes % 256 == 0:
+                try:
+                    self._conn.execute(
+                        "DELETE FROM conv_prefix WHERE sid NOT IN "
+                        "(SELECT sid FROM conv_prefix "
+                        " ORDER BY seen_ts DESC LIMIT 4096)")
+                except sqlite3.Error:
+                    pass
+
+    def prev_of_sid(self, sid: str) -> dict | None:
+        """该会话在库里最近一条请求的摘要 (给空闲过期诊断用)。
+
+        只查已提交的数据: 本次请求的行还没 INSERT (诊断发生在 begin 之前),
+        所以拿到的必然是上一轮。
+        """
+        if not sid:
+            return None
+        try:
+            r = self._reader().execute(
+                "SELECT ts, prompt_tokens, cached_tokens, agent FROM requests "
+                "WHERE sid=? ORDER BY ts DESC LIMIT 1", (sid,)).fetchone()
+        except sqlite3.Error:
+            return None
+        if r is None:
+            return None
+        return {"ts": r["ts"], "prompt": r["prompt_tokens"] or 0,
+                "cached": r["cached_tokens"] or 0, "agent": r["agent"] or ""}
+
     def _reader(self) -> sqlite3.Connection:
         """每线程一个只读连接, 避免与写锁争用。"""
         c = getattr(self._local, "conn", None)
@@ -2635,7 +2848,8 @@ class Store:
                          ("agent", "TEXT DEFAULT ''"),
                          ("first_turn", "INTEGER DEFAULT 0"),
                          ("truncated", "INTEGER DEFAULT 0"),
-                         ("compressed", "INTEGER DEFAULT 0")):
+                         ("compressed", "INTEGER DEFAULT 0"),
+                         ("idle_min", "REAL DEFAULT 0")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
         self._conn.execute(
@@ -2684,7 +2898,7 @@ class Store:
         cols = ["rid", "ts", "model", "stream", "protocol", "sid", "match_len",
                 "image_count", "audio_count", "video_count", "modalities",
                 "caller", "key_id", "agent", "first_turn", "truncated",
-                "compressed"]
+                "compressed", "idle_min"]
         vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
                 kw.get("model", ""), 1 if kw.get("stream") else 0,
                 kw.get("protocol", PROTO_CHAT),
@@ -2694,7 +2908,8 @@ class Store:
                 kw.get("caller", "default"), kw.get("key_id", ""),
                 kw.get("agent", ""), 1 if kw.get("first_turn") else 0,
                 1 if kw.get("truncated") else 0,
-                1 if kw.get("compressed") else 0]
+                1 if kw.get("compressed") else 0,
+                kw.get("idle_min") or 0]
         sql = f"INSERT INTO requests ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})"
         with self._lock:
             # "首轮"在这里判定, 和写入放在同一个临界区: 少一次加锁, 也免掉
@@ -3248,6 +3463,7 @@ class Store:
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["时间", "模型", "流式", "协议", "Agent", "首轮", "回退", "压缩",
+                    "空闲min",
                     "状态", "Key", "首字ms", "持续ms",
                     "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
                     "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
@@ -3262,6 +3478,7 @@ class Store:
                 "是" if r["first_turn"] else "",
                 "是" if r["truncated"] else "",
                 "是" if r["compressed"] else "",
+                (round(r["idle_min"], 1) if r["idle_min"] else ""),
                 r["status"] or "",
                 r["key_id"] or "",
                 None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
@@ -3500,6 +3717,7 @@ tbody tr:hover td{background:#151b26}
 .pill.ft{color:var(--faint);border-color:#333940;background:transparent}
 .pill.bk{color:#7fc4d8;border-color:#26485a;background:#101f26}
 .pill.cp{color:#d9a3f5;border-color:#4a2f63;background:#211530}
+.pill.idl{color:#e8b86d;border-color:#5c4526;background:#241c10}
 .klabel{color:var(--fg);font-weight:600}
 .kmask{color:var(--faint);font-size:11px}
 .small{font-size:11px}
@@ -3832,6 +4050,9 @@ function rowText(x){
   // 原地压缩是这一轮命中率骤降最常见的原因, 而且完全看不出来 —— 内容真被
   // 摘要替换了, 但会话 id 没变, 所以面板上只有"命中率掉到 15%"。
   if(x.compressed) mark.push('客户端原地压缩 (历史被摘要替换, 命中只到压缩点之前)');
+  // 空闲过期: 内容和键都没变, 是上游把缓存丢了。不写出来的话, agent 会
+  // 把这条 0.7% 当成前缀被破坏, 白查一遍。
+  if(x.idle_min) mark.push(`空闲 ${Math.round(x.idle_min)} 分钟后上游缓存已过期 (内容未变, 再发一轮即重新预热)`);
   if(ag || mark.length) out.push(`来源  ${ag || '未标注'}${mark.length ? ' · ' + mark.join(' · ') : ''}`);
   if(x.sid) out.push(`会话  ${x.sid}   前缀匹配 ${n(x.match_len)} 条`);
   // 上游直接 429/断流时三样 token 都是 0, 这时候还印"命中率 0.0%"只会让
@@ -4180,7 +4401,8 @@ async function tick(){
       const tags = (ag?`<span class="pill ${agCls}" title="X-Agent-Type: ${esc(x.agent)}">${esc(agLabel)}</span>`:'<span class="dim">—</span>')
         + (x.first_turn?'<span class="pill ft" title="该会话的第一条请求, cached=0 是必然, 不算 miss">首</span>':'')
         + (x.truncated?'<span class="pill bk" title="历史比同会话上一轮短 (回退/截断), 前缀仍然完整">回退</span>':'')
-        + (x.compressed?'<span class="pill cp" title="客户端原地压缩: 历史被摘要替换, 同会话前缀被改写。命中部分只到压缩点之前">压缩</span>':'');
+        + (x.compressed?'<span class="pill cp" title="客户端原地压缩: 历史被摘要替换, 同会话前缀被改写。命中部分只到压缩点之前">压缩</span>':'')
+        + (x.idle_min?'<span class="pill idl" title="与上一轮相隔 '+x.idle_min+' 分钟, 上游 prompt cache 已过期。内容没变, 重发一次就重新预热">闲 '+(x.idle_min>=60?Math.round(x.idle_min/6)/10+'h':Math.round(x.idle_min)+'m')+'</span>':'');
       return `<tr class="${i===0&&isNew?'flash':''}">
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
@@ -4340,6 +4562,10 @@ class Handler(BaseHTTPRequestHandler):
             # 客户端原地压缩: 内容真的变了, 谁也救不了 —— 但也不是 bug。
             # 单独一类, 否则每次压缩都制造一条 MISS! 把真故障淹掉。
             severity = "compress"
+        elif d.get("idle"):
+            # 空闲过期: 内容没变, 是上游把它们丢了。既不是 bug 也不是
+            # 客户端的错, 单独一个 tag 才能在统计里一眼看出来。
+            severity = "idle"
         elif "破坏" in v or "下降" in v or "前缀被改写" in v:
             severity = "alert"
         elif d["first_turn"] or d["prompt"] <= 1024:
@@ -4349,7 +4575,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             severity = "ok"
         tag = {"alert": "MISS!", "back": "back", "compress": "compact",
-               "info": "init", "warn": "MISS!", "ok": "ok"}[severity]
+               "idle": "idle", "info": "init", "warn": "MISS!", "ok": "ok"}[severity]
         line = (f"[CACHE] {tag:<5} sid={d['sid'][:16]} "
                 f"hit={hit*100:5.1f}% prompt={d['prompt']:<6} "
                 f"cached={d['cached']:<6} msgs={d['msgs']}"
@@ -4975,13 +5201,16 @@ class Handler(BaseHTTPRequestHandler):
         agent_type = _agent_type(getattr(self, "headers", None))
         truncated = bool(diag and diag.get("truncated"))
         compressed = bool(diag and diag.get("compressed"))
+        # 空闲分钟只在"丢基线后回查库内上一轮"时才有值, 平时是 0。
+        idle_min = round(float((diag or {}).get("idle_min") or 0.0), 1)
         rowid = self.store.begin(rid=rid, model=model, stream=stream,
                                  protocol=proto, sid=sid,
                                  match_len=mlen, image_count=mod["count"],
                                  audio_count=mod["audio"], video_count=mod["video"],
                                  modalities=mod["modalities"], caller=caller,
                                  key_id=key_id, agent=agent_type,
-                                 truncated=truncated, compressed=compressed)
+                                 truncated=truncated, compressed=compressed,
+                                 idle_min=idle_min)
         t0 = time.perf_counter()
         # 我们自己的准备耗时。正常应在个位数毫秒; 如果它涨到几十毫秒,
         # 瓶颈在序列化或 SQLite, 不在上游。
@@ -5553,6 +5782,9 @@ def main():
                          (PROTO_MESSAGES, UPSTREAM_MESSAGES)):
         Handler.route[_proto] = _upstream_route(UPSTREAM, Handler.pool, _url)
     Handler.cache_diag = CacheDiag()
+    # 没有内存基线时回查库内上一轮 —— 否则重启后的第一条请求永远报"首轮",
+    # 而它往往是"空闲太久, 上游缓存已经过期"。只读查询, 不参与决策。
+    Handler.cache_diag.attach_prev_lookup(store.prev_of_sid)
     # 前缀摘要落盘只对"键由内容决定"的模式有用: conv/first-user 的键是
     # header 的纯函数, 重启本来就不变; off 每次新键, 记了也没有下一轮。
     Handler.registry = cls(

@@ -49,7 +49,7 @@ jobs:
             scripts/ci_port_busy.py scripts/ci_money_format.py \
             scripts/ci_cache_diag.py scripts/ci_key_pool.py \
             scripts/ci_speed_metric.py scripts/ci_responses_protocol.py \
-            scripts/ci_messages_protocol.py
+            scripts/ci_messages_protocol.py scripts/ci_idle_restart.py
 
       # The Python 3.8 leg of the matrix is real, not decorative: PEP 585
       # annotations like `dict[str, int]` raise TypeError at definition time
@@ -177,6 +177,21 @@ jobs:
       - name: Cache diagnostic must not cry wolf
         shell: bash
         run: python scripts/ci_cache_diag.py
+
+      # A restart used to reset the in-memory baseline, so the first turn
+      # afterwards was labelled "first turn (no reusable prefix, miss is
+      # normal)" no matter how deep the conversation was. Real case: turn 485
+      # of a 256k conversation, idle 45 minutes, 0.7% cached, 41x a normal
+      # turn -- the cache had simply expired upstream, and both the label and
+      # the "前缀匹配 0 条" next to it pointed at the wrong thing.
+      #
+      # This starts the proxy twice against the same database and asserts that
+      # (a) match_len is recovered from the persisted digest rather than
+      # reported as 0, and (b) the turn is tagged `idle` with its idle
+      # minutes, in the log, the database and the CSV export.
+      - name: Restart + idle reads as idle expiry, not a first turn
+        shell: bash
+        run: python scripts/ci_idle_restart.py
 
       # The panel prints one "速度 t/s" per row, and for a while that meant
       # decode-only: output / (total - first token). On a workload where the
