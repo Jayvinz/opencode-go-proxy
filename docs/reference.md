@@ -256,6 +256,11 @@ Which surfaces are protected:
 | `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
 | `/health` | no — liveness probe for reverse proxies and monitors |
 
+The three generation endpoints (`chat/completions`, `responses`, `messages`)
+each forward only to their **own** protocol upstream; the proxy never translates
+between protocols, and `count_tokens` follows the messages target. Switching
+protocol is the client's job — see "Same-protocol forwarding only" in the README.
+
 Open the dashboard once as `http://127.0.0.1:45104/?key=my-secret-token`; it
 stores the token in `localStorage` and strips it from the address bar.
 

@@ -229,6 +229,10 @@ PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 | `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
 | `/health` | 否 —— 反代和监控的存活探针 |
 
+三条生成端点（`chat/completions`、`responses`、`messages`）各自只转发到**同协议**的
+上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要换协议，
+是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
+
 首次打开面板时用 `http://127.0.0.1:45104/?key=my-secret-token`，它会把口令
 存进 `localStorage` 并把它从地址栏清掉。
 

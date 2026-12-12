@@ -203,6 +203,26 @@ Cline、Continue、LiteLLM、各种编辑器的 OpenAI 接入都能用。
 | `POST /v1/messages/count_tokens` | 上下文计数，透明转发、不记账 |
 | `GET /v1/models` | 透传模型列表 |
 
+### 只做同协议转发，不做协议互转
+
+代理在**同一协议内**转发，三套协议各走各的：
+
+| 下游入口 | 上游落点 |
+|---|---|
+| `POST /v1/chat/completions` | `.../openai/v1/chat/completions` |
+| `POST /v1/responses` | `.../openai/v1/responses` |
+| `POST /v1/messages`（含 `count_tokens`） | `.../anthropic/v1/messages` |
+
+请求体原样送出、响应原样送回：不把 chat 的 `messages` 改写成 `input[]`，也不把
+Anthropic 的 content block 翻成 OpenAI 形状，三条路径之间也不会互相回退。
+
+所以**换协议是客户端的事**：用 `/v1/chat/completions` 去打一个上游按 Responses 实现
+的模型，仍然会撞上游那层转换的 bug（见下一节），要绕开必须让客户端自己说 Responses
+协议。同理，`/v1/messages` 也不会替你把 Anthropic 请求翻译成 chat 请求去适配别的模型。
+
+为什么不做互转：自写的一层转换会成为新的 bug 源，而且和上游已有的翻译叠在一起之后，
+出错时无法判断是哪一层转坏的。少一层，就少一层要排查的东西。
+
 ### Responses 协议端点
 
 有些模型在上游本身就是 Responses 协议实现的（例如 `subq-savant` 系列）。

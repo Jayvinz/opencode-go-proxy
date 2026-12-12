@@ -214,6 +214,31 @@ the two differ by ~1.9× and mixing them would mislead.
 | `POST /v1/messages/count_tokens` | context counting, forwarded, not accounted |
 | `GET /v1/models` | proxied model list |
 
+### Same-protocol forwarding only — no protocol translation
+
+Each endpoint forwards **within its own protocol**; the three do not convert
+into one another:
+
+| Downstream | Upstream |
+|---|---|
+| `POST /v1/chat/completions` | `.../openai/v1/chat/completions` |
+| `POST /v1/responses` | `.../openai/v1/responses` |
+| `POST /v1/messages` (and `count_tokens`) | `.../anthropic/v1/messages` |
+
+The body goes out as-is and the response comes back as-is: no rewriting chat
+`messages` into `input[]`, no turning Anthropic content blocks into OpenAI
+shapes, and no falling back from one path to another.
+
+Changing protocol is therefore **the client's job**: sending
+`/v1/chat/completions` to a model the upstream implements on the Responses
+protocol still hits the upstream translation bug (next section) — the way
+around it is for the client to speak Responses. Likewise `/v1/messages` will
+not translate an Anthropic request into a chat request to suit another model.
+
+Why not translate: a layer we write becomes a new source of bugs, and once it
+stacks on top of the upstream's own translation, a failure no longer tells you
+which layer mangled the request. One less layer, one less thing to diagnose.
+
 ### The Responses endpoint
 
 Some models are implemented on the Responses protocol upstream (the
