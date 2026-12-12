@@ -1376,6 +1376,31 @@ def _lineage_hint(headers) -> str:
     return " ".join(out)
 
 
+def _agent_type(headers) -> str:
+    """客户端声明的 agent 类型 (X-Agent-Type), 用于在面板上区分请求来源。
+
+    实测取值: main / subagent / team / compacting。三者的缓存行为完全不同 ——
+    main 是正常追加, subagent 每次 2 条消息 25k token, team 首轮会把整份
+    共享 transcript (340k+) 灌进来, compacting 则要读全文再摘要 (388k)。
+    所以这一列是"这笔钱花在哪种形态上"的唯一线索。
+
+    归一化: 小写、只留 [a-z0-9._-]、截 24 字符。不做白名单 —— 客户端以后
+    加新类型时, 面板原样显示比归成 "other" 有用。
+    """
+    if headers is None:
+        return ""
+    try:
+        v = headers.get("X-Agent-Type")
+    except Exception:          # 面板字段不值得让请求失败
+        return ""
+    if not isinstance(v, str):
+        return ""
+    v = v.strip().lower()
+    # 只留安全字符: 这个值会进 HTML, 也会进 CSV。
+    v = "".join(ch for ch in v[:24] if ch.isalnum() or ch in "._-")
+    return v
+
+
 def _affinity(headers) -> str:
     """客户端声明的会话归属 id, 用作**缓存命名空间**。
 
@@ -2350,7 +2375,17 @@ CREATE TABLE IF NOT EXISTS requests (
   modalities     TEXT    DEFAULT 'text',
   error          TEXT    DEFAULT '',
   in_flight      INTEGER DEFAULT 1,
-  key_id         TEXT    DEFAULT ''
+  key_id         TEXT    DEFAULT '',
+  -- 客户端的 X-Agent-Type: main / subagent / team / compacting。
+  -- 这决定了一次请求的形态 (子代理只有 2 条消息, team 首轮会灌整份
+  -- transcript, compacting 要读全文), 是拆账的唯一线索。
+  agent          TEXT    DEFAULT '',
+  -- 该会话的第一条请求。它必然 cached=0, 用来把"首轮本来就 miss"
+  -- 和"该命中却没命中"区分开 —— 混在一起看会让 miss 率虚高。
+  first_turn     INTEGER DEFAULT 0,
+  -- 本轮历史比同会话上一轮短 (回退/截断)。这种 cached 变小是正常的,
+  -- 前缀并没有被破坏, 不该算 miss。
+  truncated      INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
@@ -2427,6 +2462,12 @@ class Store:
             self._conn.executescript(SCHEMA)
             self._migrate()
             self._conn.commit()
+            # 见过的会话 id, 用来判定"这轮是不是该会话的首条请求"。
+            # 放内存而不是每个请求查一次库: 会话总数很小 (实测每天几十个,
+            # 一年也就 ~1MB), 而请求是每秒级别的。启动时一次性载入, 所以
+            # 重启后判定的仍是**真实**首轮, 不会因为内存清空把老会话误判。
+            self._sids = {r[0] for r in self._conn.execute(
+                "SELECT DISTINCT sid FROM requests WHERE sid<>''")}
         self._stop = threading.Event()
         self._flusher = threading.Thread(target=self._flush_loop, daemon=True,
                                          name="store-flusher")
@@ -2534,26 +2575,58 @@ class Store:
                          # 下游用的是哪套协议: chat / responses。
                          # 同一模型可能两种协议都能进, 但只有 responses
                          # 路径能把工具结果原样交给上游, 排障时要能区分。
-                         ("protocol", "TEXT DEFAULT 'chat'")):
+                         ("protocol", "TEXT DEFAULT 'chat'"),
+                         # 下面三列是面板上的分类标签, 见 SCHEMA 里的注释。
+                         ("agent", "TEXT DEFAULT ''"),
+                         ("first_turn", "INTEGER DEFAULT 0"),
+                         ("truncated", "INTEGER DEFAULT 0")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_req_key ON requests(key_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_req_sid ON requests(sid)")
 
     # -- 写入 -----------------------------------------------------
+    def touch_sid(self, sid: str) -> bool:
+        """登记会话 id; 返回 True 表示第一次见到 (= 该会话的首条请求)。
+
+        begin() 内部已经做到了同一件事 (同一个临界区, 见下), 所以请求路径
+        不再单独调用它 —— 那是白白多一次加锁。保留这个入口是给测试和
+        离线脚本用的。
+        """
+        if not sid:
+            return False
+        with self._lock:
+            if sid in self._sids:
+                return False
+            self._sids.add(sid)
+            return True
+
     def begin(self, **kw) -> int:
         cols = ["rid", "ts", "model", "stream", "protocol", "sid", "match_len",
                 "image_count", "audio_count", "video_count", "modalities",
-                "caller", "key_id"]
+                "caller", "key_id", "agent", "first_turn", "truncated"]
         vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
                 kw.get("model", ""), 1 if kw.get("stream") else 0,
                 kw.get("protocol", PROTO_CHAT),
                 kw.get("sid", ""), kw.get("match_len", 0),
                 kw.get("image_count", 0), kw.get("audio_count", 0),
                 kw.get("video_count", 0), kw.get("modalities", "text"),
-                kw.get("caller", "default"), kw.get("key_id", "")]
+                kw.get("caller", "default"), kw.get("key_id", ""),
+                kw.get("agent", ""), 1 if kw.get("first_turn") else 0,
+                1 if kw.get("truncated") else 0]
         sql = f"INSERT INTO requests ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})"
         with self._lock:
+            # "首轮"在这里判定, 和写入放在同一个临界区: 少一次加锁, 也免掉
+            # "调用方必须在 begin 之前调 touch_sid"这种一改就容易忘的约定
+            # (忘了就永远是首轮, 而首轮标签的意义正是"cached=0 属正常")。
+            idx = cols.index("first_turn")
+            sid0 = kw.get("sid", "")
+            if not kw.get("first_turn") and sid0 and sid0 not in self._sids:
+                vals[idx] = 1
+            if sid0:
+                self._sids.add(sid0)
             cur = self._conn.execute(sql, vals)
             self._mark_dirty()
             return cur.lastrowid
@@ -3095,7 +3168,8 @@ class Store:
         rs = self._reader().execute(sql, params).fetchall()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["时间", "模型", "流式", "协议", "状态", "Key", "首字ms", "持续ms",
+        w.writerow(["时间", "模型", "流式", "协议", "Agent", "首轮", "回退",
+                    "状态", "Key", "首字ms", "持续ms",
                     "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
                     "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
                     "图片", "模态", "会话", "匹配", "错误"])
@@ -3104,7 +3178,11 @@ class Store:
             w.writerow([
                 time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
                 r["model"], "是" if r["stream"] else "否",
-                r["protocol"] or "chat", r["status"] or "",
+                r["protocol"] or "chat",
+                r["agent"] or "",
+                "是" if r["first_turn"] else "",
+                "是" if r["truncated"] else "",
+                r["status"] or "",
                 r["key_id"] or "",
                 None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
                 None if r["duration_ms"] is None else round(r["duration_ms"], 1),
@@ -3333,6 +3411,14 @@ tbody tr:hover td{background:#151b26}
 .pill.warn{color:var(--warn);border-color:#5e4720;background:#241d10}
 .pill.err{color:var(--err);border-color:#5c2c30;background:#241315}
 .pill.off{color:var(--faint)}
+/* agent 类型: 主会话不作噪音, 其余三种各自一色, 一眼能扫出"这轮是谁发的" */
+.pill.ag{color:var(--faint);border-color:#333940;background:#1a1d22}
+.pill.sub{color:var(--accent);border-color:#2b4a73;background:#16243a}
+.pill.team{color:var(--violet);border-color:#4c3070;background:#241a33}
+.pill.cmp{color:var(--warn);border-color:#5e4720;background:#241d10}
+/* 首轮 / 回退: 两个都不算故障, 但会让命中率看起来很难看, 所以单独标出来 */
+.pill.ft{color:var(--faint);border-color:#333940;background:transparent}
+.pill.bk{color:#7fc4d8;border-color:#26485a;background:#101f26}
 .klabel{color:var(--fg);font-weight:600}
 .kmask{color:var(--faint);font-size:11px}
 .small{font-size:11px}
@@ -3525,7 +3611,9 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
       <thead><tr>
         <th class="l" scope="col">时间</th><th class="l" scope="col">模型</th>
         <th class="l" scope="col">Key</th>
-        <th class="l" scope="col">模式</th><th scope="col">状态</th>
+        <th class="l" scope="col">模式</th><th class="l" scope="col"
+            title="X-Agent-Type: main / subagent / team / compacting。首轮=该会话第一条请求; 回退=历史比上轮短">Agent</th>
+        <th scope="col">状态</th>
         <th class="g" scope="col">首字</th><th scope="col">持续</th>
         <th scope="col" title="纯解码: 输出 token / 生成耗时(不含首字)">解码 t/s</th>
         <th class="g" scope="col">输出</th><th scope="col">命中</th>
@@ -3534,7 +3622,7 @@ tbody tr:hover .cpbtn{color:var(--dim);border-color:var(--line)}
         <th class="g" scope="col">模态</th><th class="l" scope="col">会话/匹配</th>
         <th scope="col"><span class="sr-only">复制排查信息</span></th>
       </tr></thead>
-      <tbody id="rows"><tr><td colspan="17" class="empty">等待请求…</td></tr></tbody>
+      <tbody id="rows"><tr><td colspan="18" class="empty">等待请求…</td></tr></tbody>
     </table>
   </div>
 </section>
@@ -3653,6 +3741,14 @@ function rowText(x){
   out.push(`[opencode-go-proxy] 缓存排查 ${stamp} · rid=${x.rid}`);
   out.push(`模型  ${x.model} (${proto}, ${x.stream ? '流式' : '非流式'})`);
   out.push(`状态  ${x.in_flight === 1 ? '进行中' : (x.status ?? '—')}`);
+  // 来源形态 + 两个"看起来像 miss 但不是"的标记。agent 直接决定这轮
+  // 该花多少钱 (compacting 一发 388k, subagent 只有 25k), 不给的话
+  // agent 看到一个 0% 命中没法判断值不值得查。
+  const ag = (x.agent || '').toLowerCase();
+  const mark = [];
+  if(x.first_turn) mark.push('会话首轮 (cached=0 属正常)');
+  if(x.truncated) mark.push('历史回退 (cached 变小属正常)');
+  if(ag || mark.length) out.push(`来源  ${ag || '未标注'}${mark.length ? ' · ' + mark.join(' · ') : ''}`);
   if(x.sid) out.push(`会话  ${x.sid}   前缀匹配 ${n(x.match_len)} 条`);
   // 上游直接 429/断流时三样 token 都是 0, 这时候还印"命中率 0.0%"只会让
   // agent 以为这是一次真 miss。整行略过, 由下面的错误行交代发生了什么。
@@ -3977,7 +4073,7 @@ async function tick(){
     // ---- 明细 ----
     $('h-req').textContent = r.length ? '最近 ' + r.length + ' 条' : '';
     const tb = $('rows');
-    if(!r.length){ tb.innerHTML='<tr><td colspan="17" class="empty">暂无记录</td></tr>'; return; }
+    if(!r.length){ tb.innerHTML='<tr><td colspan="18" class="empty">暂无记录</td></tr>'; return; }
     // 鼠标按在表上时不重绘这张表: 整块 innerHTML 换掉会让 mousedown 与
     // mouseup 落在不同节点上, 浏览器便在 <tbody> 上派发 click —— 复制按钮
     // 于是"点不动", 而且只在手慢的时候复现。松开 (或 5 秒兜底) 后再正常刷。
@@ -3991,11 +4087,21 @@ async function tick(){
       const rate = x.cache_rate*100;
       const mm = (x.modalities||'text');
       const multi = mm!=='text';
+      // agent / 首轮 / 回退。后两个都不是故障, 但它们让命中率看起来毫无
+      // 理由地难看 (首轮必然 cached=0, 回退时 cached 绝对量必然下降),
+      // 不标出来就得每次翻日志才知道这是不是真问题。
+      const ag = (x.agent||'').toLowerCase();
+      const agCls = ag==='subagent'?'sub':(ag==='team'?'team':(ag.indexOf('compact')===0?'cmp':'ag'));
+      const agLabel = ag.length>12 ? ag.slice(0,12)+'…' : ag;
+      const tags = (ag?`<span class="pill ${agCls}" title="X-Agent-Type: ${esc(x.agent)}">${esc(agLabel)}</span>`:'<span class="dim">—</span>')
+        + (x.first_turn?'<span class="pill ft" title="该会话的第一条请求, cached=0 是必然, 不算 miss">首</span>':'')
+        + (x.truncated?'<span class="pill bk" title="历史比同会话上一轮短 (回退/截断), 前缀仍然完整">回退</span>':'');
       return `<tr class="${i===0&&isNew?'flash':''}">
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
         <td class="l dim" title="${esc(x.key_id||'')}">${esc(keyName(x.key_id))}</td>
         <td class="l"><span class="pill ${x.stream?'s':'n'}">${x.stream?'流式':'普通'}</span>${x.protocol==='responses'?'<span class="pill mm" title="/v1/responses">resp</span>':(x.protocol==='messages'?'<span class="pill mm" title="/v1/messages">msg</span>':'')}</td>
+        <td class="l">${tags}</td>
         <td class="${cls}">${st}</td>
         <td class="g ${x.ttft_ms==null?'dim':''}">${x.ttft_ms==null?'—':durParts(x.ttft_ms).join('')}</td>
         <td>${inflight?'<span class="warn">进行中</span>':durParts(x.duration_ms).join('')}</td>
@@ -4759,12 +4865,23 @@ class Handler(BaseHTTPRequestHandler):
             body["stream_options"] = so
 
         rid = uuid.uuid4().hex[:10]
+        # 面板上的三个分类标签。口径都是为了拆账"这笔钱花在哪":
+        #   agent    —— 客户端声明的形态 (main / subagent / team / compacting)
+        #   first    —— 该会话的第一条请求, cached=0 是必然, 不该算 miss
+        #   trunc    —— 本轮历史比上轮短 (回退/截断), cached 变小同样正常
+        # 三个都在这里算, 而不是等请求结束再 UPDATE 补: 一次 INSERT 写完,
+        # 不用多一次写事务; 更要紧的是 compacting/team 这类请求要跑 20~30 秒,
+        # 若等 finish 才打标签, 面板在这半分钟里恰好看不到"这条为什么贵"。
+        # first 由 begin() 在它自己的锁内判定 (见 Store.begin 的注释)。
+        agent_type = _agent_type(getattr(self, "headers", None))
+        truncated = bool(diag and diag.get("truncated"))
         rowid = self.store.begin(rid=rid, model=model, stream=stream,
                                  protocol=proto, sid=sid,
                                  match_len=mlen, image_count=mod["count"],
                                  audio_count=mod["audio"], video_count=mod["video"],
                                  modalities=mod["modalities"], caller=caller,
-                                 key_id=key_id)
+                                 key_id=key_id, agent=agent_type,
+                                 truncated=truncated)
         t0 = time.perf_counter()
         # 我们自己的准备耗时。正常应在个位数毫秒; 如果它涨到几十毫秒,
         # 瓶颈在序列化或 SQLite, 不在上游。

@@ -34,6 +34,7 @@ FILES = [
     "scripts/ci_lineage_hint.py",
     "scripts/ci_conv_key.py",
     "scripts/ci_session_spool.py",
+    "scripts/ci_request_tags.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]

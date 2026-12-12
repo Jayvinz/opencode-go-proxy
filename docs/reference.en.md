@@ -198,6 +198,35 @@ clipboard API and falls back to the legacy one when the dashboard is served
 over plain `http://` on a LAN address, so no HTTPS and no extra permission is
 required.
 
+### The Agent column: three tags that split a misleading bill
+
+The `Agent` column comes from the client's `X-Agent-Type` and tells you **who
+sent this turn**. The four shapes differ by an order of magnitude, and averaged
+together they only produce "the hit rate is unstable":
+
+| Tag | Meaning | Typical cost |
+|---|---|---|
+| `main` | main conversation, normal append | steady 98–99% cached |
+| `subagent` | subagent, starts with 2 messages | ~25k cold, about $0.002 |
+| `team` | teammate, first turn replays the shared transcript | 340k+ cold, about $0.03 |
+| `compacting` | compaction, reads the full history to summarise it | 388k, about $0.04 |
+
+Two more badges sit in the same column, and both mean **"looks like a miss,
+isn't one"**:
+
+- **`首` (first)** — this is the conversation's first request. Upstream cache is
+  namespaced per session, so a new conversation has no prefix to reuse and
+  `cached=0` is physics, not damage.
+- **`回退` (rollback)** — this turn's history is *shorter* than the previous turn
+  of the same conversation. The absolute `cached` count necessarily drops, but
+  the prefix is intact, so the turn still hits and must not be counted as a miss.
+
+Both flags are decided on the server, not in the browser: `首` comes from
+whether the metrics database already has a row for that sid (so a restart does
+not relabel live conversations as new), and `回退` comes from the cache
+diagnostic's prefix comparison. The CSV export carries `Agent` / first / rollback
+columns, and the copied text carries a single `来源` (source) line.
+
 ---
 
 ---

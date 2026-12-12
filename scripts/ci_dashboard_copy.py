@@ -62,7 +62,7 @@ def main():
     sec = sec[:sec.find("</table>")]
     thead = sec[sec.find("<thead>"):sec.find("</thead>")]
     ncol = len(re.findall(r"<th\b", thead))
-    ok("请求明细表头有 17 列", ncol == 17, "实际 %d 列" % ncol)
+    ok("请求明细表头有 18 列", ncol == 18, "实际 %d 列" % ncol)
     ok("表头最后一列是复制占位 (只有 sr-only 文字)",
        'aria-label="复制排查信息"' in thead or "复制排查信息" in thead)
     colspans = [int(x) for x in re.findall(r'<td colspan="(\d+)"', sec)]
@@ -90,6 +90,11 @@ def main():
         ("前缀匹配", "文本里带前缀匹配长度"),
         ("额度 $", "文本里带额度消耗"),
         ("stamp", "时间取自后端下发的 stamp (与日志同格式)"),
+        # 粘给 agent 的文本必须自带"这轮是什么形态" —— 一个 0% 命中在
+        # subagent 上是设计如此, 在 main 上才是问题。
+        ("来源  ${ag", "文本里带 agent 形态"),
+        ("会话首轮", "文本说明首轮 cached=0 属正常"),
+        ("历史回退", "文本说明回退时 cached 变小属正常"),
     ]:
         ok(label, needle in js, "缺 %r" % needle)
     ok("日志 grep 用的是 sid 前 16 位",
