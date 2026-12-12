@@ -450,7 +450,22 @@ without cache would be $0.066786  saved $0.053934 (81%)
 
 `--csv out.csv` exports the details.
 
----
+`analyze_cache.py` reads only the database and answers "how bad". For "why" you
+need the verdict line from the log — `audit_cache_miss.py` joins both and ranks
+the wasted tokens and spend by cause:
+
+```bash
+python3 scripts/audit_cache_miss.py --days 2
+```
+
+Measured over 2026-12-10..12 (6,600 turns): misses are **1.7%** of the turns but
+**21%** of the spend. By tokens it is 1.2% — a cache read costs about 1/25 of
+list price, and misses cluster on large contexts (152k on average), so a 98% hit
+rate does not mean the cost is already minimal.
+
+The causes are lopsided too: the client rewriting images and reminders in the
+middle of the history is over half, the upstream evicting its own cache a third,
+and genuine "retry rebuilt the history" under 10%.
 
 ---
 

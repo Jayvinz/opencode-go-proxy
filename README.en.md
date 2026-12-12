@@ -403,6 +403,8 @@ cooldowns, and state survives restarts —
 - **[Protocol comparison](docs/protocols.en.md)** — where each of chat / responses /
   messages is forwarded, how usage maps, where the cache lives, and the upstream
   limits, on one page with measured numbers
+- **`python3 scripts/audit_cache_miss.py`** — why the cache missed: wasted
+  tokens and spend by cause (reads `cache.log` and the metrics database)
 - **`python3 bench.py`** / **`bench_live.py`** — component and end-to-end
   benchmarks
 - **`mock_upstream.py`** / **`mock_cache_upstream.py`** — develop without

@@ -365,6 +365,8 @@ OPENCODE_KEY_MODE=serial          # 或 balance
   与环境变量、key 池规则、安全说明、性能数据、已知限制、测试体系
 - **[三协议对照](docs/protocols.md)** —— chat / responses / messages 的落点、
   用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
+- **`python3 scripts/audit_cache_miss.py`** —— 缓存 miss 归因: 按原因排白读的
+  token 与额度 (读 `cache.log` + 指标库)
 - **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测
 - **`mock_upstream.py`** / **`mock_cache_upstream.py`** —— 不花额度做开发
 
