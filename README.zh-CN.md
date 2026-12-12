@@ -280,6 +280,12 @@ curl http://127.0.0.1:45104/v1/messages \
 长度）。它不生成、不计费，所以**不进指标库** —— 否则面板会多出一堆 `prompt=0`
 的行，把速度和命中率的统计口径搅乱。
 
+**缓存归属两套协议不同（实测）**：`chat/completions` 与 `responses` 的上游缓存按
+session 命名 —— 同一个 sid 再发一次仍然命中（实测 96–99%），换了 sid 即使内容一字
+不差也 miss；`messages` 按 `cache_control` 断点的内容走，换 sid 照样命中。所以"换会话"只对
+前两者有代价。三条路径的落点、用量字段与全部实测数据见
+[三协议对照](docs/protocols.zh-CN.md)。
+
 ---
 
 ## 常用配置
@@ -351,6 +357,8 @@ OPENCODE_KEY_MODE=serial          # 或 balance
 
 - **[参考手册](docs/reference.zh-CN.md)** —— 前缀缓存的原理与日志怎么看、完整命令行
   与环境变量、key 池规则、安全说明、性能数据、已知限制、测试体系
+- **[三协议对照](docs/protocols.zh-CN.md)** —— chat / responses / messages 的落点、
+  用量字段映射、缓存归属与上游限制，一页看完（含实测数字）
 - **`python3 bench.py`** / **`bench_live.py`** —— 组件级与端到端压测
 - **`mock_upstream.py`** / **`mock_cache_upstream.py`** —— 不花额度做开发
 

@@ -8,6 +8,7 @@
 
 ## Contents
 
+- [三协议对照与实测](protocols.zh-CN.md) —— chat / responses / messages 的差异
 - [请求头是怎么加上的](#请求头是怎么加上的)
 - [上游 API Key](#上游-api-key)
 - [部署与访问控制](#部署与访问控制)

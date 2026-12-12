@@ -10,6 +10,7 @@ The short version — install it, connect a client, read the dashboard — is in
 
 ## Contents
 
+- [The three protocols, side by side](protocols.md) — chat / responses / messages differences
 - [How the header is attached](#how-the-header-is-attached)
 - [Upstream API keys](#upstream-api-keys)
 - [Deployment: port, bind, access](#deployment-port-bind-access)

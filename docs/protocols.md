@@ -1,0 +1,117 @@
+# The three protocols, side by side
+
+One page for the differences between `chat/completions`, `responses` and
+`messages`, plus which behaviours are **measured** and which are upstream
+limits. Every number below comes from the real upstream (not a mock), measured
+on 2026-12-12 against `opencode.ai/inference/go`.
+
+---
+
+## 1. Endpoints and targets
+
+| Downstream | Upstream | Protocol name (in `requests.protocol`) |
+|---|---|---|
+| `POST /v1/chat/completions` | `.../openai/v1/chat/completions` | `chat` |
+| `POST /v1/responses` | `.../openai/v1/responses` | `responses` |
+| `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
+| `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | not recorded |
+
+Forwarding is **same-protocol only**; nothing is translated. Targets derive from
+`OPENCODE_UPSTREAM` and can be overridden per protocol with
+`OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES`; the same host
+shares one connection pool.
+
+## 2. What happens to the request body
+
+Except for the two items below, the body is forwarded byte for byte (the
+`scripts/ci_*_protocol.py` tests assert whole-body equality):
+
+- `session` / `session_id` is consumed as a session override and stripped (a
+  proxy extension)
+- `stream_options.include_usage` is injected **only** into chat; the other two
+  protocols reject it
+
+Responses come back untouched, including SSE `event:` names and framing.
+
+## 3. Usage and cost fields
+
+| Internal field | chat | responses | messages (Anthropic) |
+|---|---|---|---|
+| `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` |
+| `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
+| `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` |
+| `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` |
+| Cost | `cost` / `opencode.{list_cost,allowance,billing_source}` | same | same |
+
+**The Anthropic trap**: `input_tokens` is only the *uncached remainder*. One
+measured cached request reports `input=13 / cache_read=5411`; treating
+`input_tokens` as the prompt size yields a **41623%** hit rate, while the sum
+gives 5424 / 5411 = 99.8%.
+
+Streaming usage also lives in different places: chat in a data frame carrying
+`usage`, responses in `response.completed` → `response.usage`, messages in
+`message_delta.usage` (`message_start.message.usage` has tokens but no cost
+block).
+
+## 4. Where the cache actually lives (the least intuitive part)
+
+Same body, only the `session` override changed:
+
+| Protocol | Second call, same sid | Different sid, identical content |
+|---|---|---|
+| `chat/completions` (prompt=3235) | `cached=3200` | **`cached=0`** |
+| `responses` (input=3705) | `cached=3584` | **`cached=0`** |
+| `messages` (with `cache_control`) | `cache_read=2503` | **`cache_read=2503`** |
+
+- **chat / responses cache per session**: change the sid and identical content misses.
+- **messages caches per `cache_control` breakpoint**: a new sid still hits.
+
+Consequences:
+
+- `x-opencode-session` is required for **admission and routing** (omit it and you
+  get `400 MissingSessionID`, "cannot be routed efficiently") — it is not the
+  cache key itself.
+- Only chat / responses ever lose a turn's cache to a session change; messages
+  never does.
+- A changed tool-call id does fork the session (the history diverges at item 2),
+  but the cost is just the new tail: after changing the id, the 2503 tokens
+  before the breakpoint still hit (`cache_read=2503`).
+
+## 5. How a session id is derived
+
+`input[]` (responses) and `content[]` (messages) are projected into chat-shaped
+messages, then run through one prefix fingerprint:
+
+- `reasoning` (responses) and `thinking` / `redacted_thinking` (messages) are
+  **skipped** — they carry per-turn ciphertext and would make every turn look new
+- `tool_use` / `tool_result` map to `tool_calls` / tool messages, so a tool
+  round-trip stays visible in the fingerprint
+- image blocks are normalised to `image_url` (`data:` URL), otherwise two
+  different screenshots hash the same
+- dates and times inside the system prompt are normalised: "a few minutes apart"
+  and "a day apart" both keep the same session (measured)
+
+Retries, stop-and-resend and regeneration all keep the prefix, so the sid stays;
+only a changed `tool_call id` inside the history forks it.
+
+## 6. Upstream limits (not ours, but you will meet them)
+
+| Limit | Symptom |
+|---|---|
+| No response storage | `store: true` and `previous_response_id` are rejected with 400; resend full history each turn |
+| Thinking cannot be disabled | `reasoning_effort: "none"` → 400 `Thinking cannot be disabled` |
+| Output floor | `max_output_tokens` < 16 → 400 `must be >= 16` |
+| Region | `beam-contributor`, `jev-1.14`, `muse-ember-1.1-free`, `muse-spark-1.2/1.3` → 403 `RegionError` |
+| Protocol | `gemini-decision-1`, `gpt-6-luna-decision` → 400 `ModelProtocolUnsupported` |
+| chat translation breaks tool results | Responses-implemented models (`subq-savant` family) fail the second chat turn with `input/N/output: must be string...`; use `/v1/responses` |
+
+## 7. Reproducing this
+
+```bash
+python scripts/ci_responses_protocol.py    # path / passthrough / usage / ttft / projection
+python scripts/ci_messages_protocol.py     # same, plus count_tokens and the cache sum
+```
+
+The cache tables need the real upstream: send the same body twice through the
+proxy with a different `body.session` on the second call and compare
+`cached_tokens` / `cache_read_input_tokens` in the response.

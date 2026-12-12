@@ -307,6 +307,13 @@ context size every turn. It produces no tokens and costs nothing, so it stays
 **out of the metrics table**; recording it would fill the dashboard with
 `prompt=0` rows and distort the speed and hit-rate figures.
 
+**The three protocols cache differently (measured).** `chat/completions` and
+`responses` cache per session — the same sid still hits on the next call
+(96–99%), while a different sid misses even with byte-identical content. `messages` caches per
+`cache_control` breakpoint, so a new sid still hits. Changing session therefore
+only costs anything on the first two. Endpoints, usage mapping and every
+measured number are in the [protocol comparison](docs/protocols.md).
+
 ---
 
 ## Configuration
@@ -384,6 +391,9 @@ cooldowns, and state survives restarts —
 - **[Reference](docs/reference.md)** — how the prefix cache works and how to read
   its log, the full CLI and environment variables, key-pool rules, security
   notes, performance numbers, limitations, tests
+- **[Protocol comparison](docs/protocols.md)** — where each of chat / responses /
+  messages is forwarded, how usage maps, where the cache lives, and the upstream
+  limits, on one page with measured numbers
 - **`python3 bench.py`** / **`bench_live.py`** — component and end-to-end
   benchmarks
 - **`mock_upstream.py`** / **`mock_cache_upstream.py`** — develop without
