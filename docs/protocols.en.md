@@ -125,8 +125,15 @@ is still reported.
 
 Three boundaries, all of them important:
 
-- Clients that do not send the header (native opencode, curl, the mock upstream)
-  fall back to `prefix` and behave byte-for-byte as before.
+- Clients that do not send the header (native opencode, curl, any plain SDK) fall
+  back to `prefix` — and they too **recover their session across a restart**: the
+  database keeps a `session_prefix` table with one rolling prefix digest per
+  conversation (`H(k) = sha(H(k-1)|msg_k)`, about 60 bytes each). After a restart
+  the proxy recomputes that digest from the request and recognises which session
+  the prefix belongs to. Without it, the first request after a restart hashes the
+  whole history into a fresh sid and re-reads the entire context at full price.
+  A single message (the system prompt) is not evidence — every conversation from
+  the same client starts with one.
 - **`X-Parent-Conversation-ID` is deliberately not used as the key.** Subagent,
   team and compaction requests carry it, but their first message is their own
   system prompt, so the parent's cache cannot serve them (measured: a subagent's

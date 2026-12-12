@@ -1305,6 +1305,16 @@ def _sha(s: str, n: int = 24) -> str:
     return hashlib.sha256(s.encode("utf-8", "replace")).hexdigest()[:n]
 
 
+def _chain_step(prev: str, item: str) -> str:
+    """前缀链的一步: H(k) = sha(H(k-1) + msg_k), H(0) = ""。
+
+    用来把一个会话的"前缀"压成一个 32 字符的摘要: 两条历史在长度 k 上的
+    摘要相同, 当且仅当前 k 条消息逐条相同。这样重启后不需要把整段历史留住,
+    也能判断"这条请求是不是接着某个旧会话在说"。
+    """
+    return _sha(prev + "\x1f" + item, 32)
+
+
 # ================================================================ 多模态识别
 
 # OpenAI / Anthropic / Gemini 常见的图片与媒体块类型
@@ -1936,13 +1946,26 @@ class CacheDiag:
 
 
 class SessionRegistry:
-    def __init__(self, max_entries: int = 1024, strip: bool = True):
+    def __init__(self, max_entries: int = 1024, strip: bool = True,
+                 spool=None):
         self._lock = threading.Lock()
-        self._records: list[tuple[tuple, str]] = []
+        # 记录 = (指纹元组, sid, 该前缀的滚动摘要)。摘要用于落盘后跨重启认人。
+        self._records: list[tuple[tuple, str, str]] = []
         self._max = max(16, max_entries)
         self._strip = strip
         self.new_sessions = 0
         self.reused = 0
+        self.recovered = 0
+        # 可选: 提供 load_session_prefix() / save_session_prefix() 的对象
+        # (实际是 Store)。没有它也能正常工作, 只是重启后认不回会话。
+        self._spool = spool
+        self._durable: dict[str, tuple[str, int]] = {}
+        if spool is not None:
+            try:
+                for sid, n, dig in spool.load_session_prefix():
+                    self._durable[dig] = (sid, int(n))
+            except Exception as e:      # 恢复失败只能退化成"重启就忘", 不能挡启动
+                sys.stderr.write(f"[proxy] 会话前缀恢复失败, 忽略: {e}\n")
         # 增量指纹缓存: 每轮请求都重算整段历史是纯 CPU 浪费,
         # 而历史前缀在绝大多数轮次里是不变的。
         # 实测 100 条 / 458KB 的对话, 全量 19ms vs 增量 0.19ms (100x)。
@@ -2010,13 +2033,16 @@ class SessionRegistry:
         return tuple(self._sig_of(m) for m in messages if isinstance(m, dict))
 
     def resolve(self, sig: tuple, model: str = "",
-                affinity: str = "") -> tuple[str, int]:
+                affinity: str = "", persist: bool = True) -> tuple[str, int]:
         """会话 ID 必须跨模型稳定: 同一对话切换模型时, 前缀仍应复用。
         因此 model 不参与指纹, 只在完全空消息时用于兜底。
 
         affinity 是客户端的 X-Conversation-ID, 这里**故意不用** —— 本类就是
         "指纹即键"的老行为, 保留它是为了让 --session-mode prefix 继续可对照。
         需要用它的子类见 ConvRegistry。
+
+        persist 只对"键由内容决定"的调用方有意义: 键是从客户端头派生的时候,
+        落盘没有任何用处(重启本来就不会变), 关掉它可以省掉一次写库。
 
         性能: 原实现每请求在全局锁内线性扫全部记录, 1024 条时单次 0.17ms,
         锁内排队后放大到 2.69ms (实测)。改为按首消息哈希分桶:
@@ -2032,30 +2058,72 @@ class SessionRegistry:
             for pos in bucket:
                 if pos >= len(self._records):
                     continue
-                rs, _sid = self._records[pos]
+                rs = self._records[pos][0]
                 k = min(len(rs), len(sig))
                 if k > best_k and rs[:k] == sig[:k]:
                     best_k, best_pos = k, pos
             if best_pos >= 0:
-                rs, sid = self._records[best_pos]
+                rs, sid, dig = self._records[best_pos]
                 # 只保留更长的那个前缀, 并刷新 LRU 位置
-                self._records[best_pos] = (sig if len(sig) >= len(rs) else rs, sid)
+                if len(sig) >= len(rs):
+                    if len(sig) > len(rs):
+                        for item in sig[len(rs):]:
+                            dig = _chain_step(dig, item)
+                    self._records[best_pos] = (sig, sid, dig)
+                    # 会话从"只有 1 条"长到"有完整前缀"时补记一次:
+                    # 1 条消息就是 system prompt, 几乎人人相同, 不能当身份。
+                    if len(rs) < 2 and persist:
+                        self._spool_save(sid, len(sig), dig)
                 self._records.append(self._records.pop(best_pos))
                 self._reindex()
                 self.reused += 1
                 return sid, best_k
-            sid = "ses_" + _sha("|".join(sig), 32)
-            self._records.append((sig, sid))
+
+            # 内存里没有: 先看持久化里有没有"这段前缀的旧主人"。走到这里的
+            # 典型场景是刚重启 (内存表空), 但它对"前缀中段被改写"同样有效。
+            sid, mlen = None, 0
+            dig = ""
+            for i, item in enumerate(sig):
+                dig = _chain_step(dig, item)
+                # i>=1: 至少两条消息才算证据, 单独一场 system prompt 说明不了
+                # 是谁 —— 同一个客户端的每个会话开头都是一样的。
+                if i >= 1:
+                    got = self._durable.get(dig)
+                    if got is not None:
+                        sid, mlen = got[0], i + 1
+            if sid is None:
+                sid = "ses_" + _sha("|".join(sig), 32)
+                self.new_sessions += 1
+                mlen = 0
+            else:
+                self.recovered += 1
+            self._records.append((sig, sid, dig))
             while len(self._records) > self._max:
                 self._records.pop(0)
             self._reindex()
-            self.new_sessions += 1
-            return sid, 0
+            if persist:
+                self._spool_save(sid, len(sig), dig)
+            return sid, mlen
+
+    def _spool_save(self, sid: str, n: int, dig: str):
+        """把"这段前缀属于这个会话"记下来。没有 spool 时只更新内存副本。"""
+        if n < 2:
+            return
+        self._durable[dig] = (sid, n)
+        if len(self._durable) > 8192:       # 内存副本也要有界
+            self._durable.pop(next(iter(self._durable)))
+        if self._spool is None:
+            return
+        try:
+            self._spool.save_session_prefix(sid, n, dig)
+        except Exception as e:
+            sys.stderr.write(f"[proxy] 会话前缀落盘失败: {e}\n")
 
     def _reindex(self):
         """重建首消息 -> 位置列表。记录数 <= max(默认1024), 重建成本可忽略。"""
         b: dict[str, list[int]] = {}
-        for i, (rs, _sid) in enumerate(self._records):
+        for i, rec in enumerate(self._records):
+            rs = rec[0]
             if rs:
                 b.setdefault(rs[0], []).append(i)
         self._buckets = b
@@ -2068,7 +2136,8 @@ class SessionRegistry:
         with self._lock:
             return {"sessions": len(self._records),
                     "new_sessions": self.new_sessions,
-                    "reused": self.reused}
+                    "reused": self.reused,
+                    "recovered": self.recovered}
 
 
 class ConvRegistry(SessionRegistry):
@@ -2093,9 +2162,11 @@ class ConvRegistry(SessionRegistry):
     def resolve(self, sig: tuple, model: str = "",
                 affinity: str = "") -> tuple[str, int]:
         if not affinity:
-            # 没带这个头的客户端 (原生 opencode / curl / 测试) 行为完全不变。
+            # 没带这个头的客户端 (原生 opencode / curl / 测试): 走指纹前缀,
+            # 并且**保持落盘** —— 这样它们重启后也能把同一个会话说回来。
             return super().resolve(sig, model, affinity)
-        _base_sid, mlen = super().resolve(sig, model, affinity)
+        # 键由 header 决定, 重启本来就不变, 落盘没有意义, 省掉这次写库。
+        _base_sid, mlen = super().resolve(sig, model, affinity, persist=False)
         return "ses_" + _sha("conv:" + affinity, 32), mlen
 
 
@@ -2255,6 +2326,16 @@ CREATE TABLE IF NOT EXISTS requests (
 CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
 CREATE INDEX IF NOT EXISTS idx_req_stat  ON requests(status);
+-- 会话前缀摘要: 重启后靠它把"同一个会话"认回来。
+-- 存的不是消息本身, 而是一条前缀链的滚动摘要 —— 只有前缀逐条一致才相等,
+-- 所以既能精确识别, 又只占 ~60 字节/条 (整个表几 MB 上限)。
+CREATE TABLE IF NOT EXISTS session_prefix (
+  digest   TEXT PRIMARY KEY,
+  sid      TEXT NOT NULL,
+  n        INTEGER NOT NULL,
+  seen_ts  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sp_seen ON session_prefix(seen_ts DESC);
 -- 注意: idx_req_key 不在这里建。老库的 requests 表还没有 key_id 列,
 -- SCHEMA 是先于 _migrate() 执行的, 在这里建索引会直接报 no such column,
 -- 整个启动就挂了。放到 _migrate() 补完列之后。
@@ -2309,6 +2390,7 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._dirty = False
         self._dirty_since = 0.0
+        self._sp_writes = 0
         self._local = threading.local()
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -2343,6 +2425,45 @@ class Store:
         if not self._dirty:
             self._dirty = True
             self._dirty_since = time.time()
+
+    # ---- 会话前缀摘要: 重启后把"同一个会话"认回来 ----
+
+    def load_session_prefix(self) -> list:
+        """把最近的前缀摘要捞回内存, 供 SessionRegistry 恢复会话身份。
+
+        单条只有 ~60 字节 (摘要 + sid + 长度), 4096 条不过几百 KB。换成
+        "把消息本身存下来"会是几十 MB 且要序列化, 所以这里只存滚动摘要。
+        """
+        with self._lock:
+            try:
+                return [(r["sid"], r["n"], r["digest"]) for r in self._conn.execute(
+                    "SELECT sid, n, digest FROM session_prefix "
+                    "ORDER BY seen_ts DESC LIMIT 4096")]
+            except sqlite3.Error as e:
+                sys.stderr.write(f"[proxy] 会话前缀读取失败, 按空表继续: {e}\n")
+                return []
+
+    def save_session_prefix(self, sid: str, n: int, digest: str):
+        """记下"某段前缀属于哪个会话"。调用频率很低: 只在会话第一次成形
+        (或重启后第一次认回) 时写一次, 不是每轮都写。"""
+        with self._lock:
+            try:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO session_prefix(digest, sid, n, seen_ts) "
+                    "VALUES(?,?,?,?)", (digest, sid, n, time.time()))
+                self._mark_dirty()
+            except sqlite3.Error as e:
+                sys.stderr.write(f"[proxy] 会话前缀写入失败: {e}\n")
+                return
+            self._sp_writes += 1
+            if self._sp_writes % 256 == 0:
+                try:
+                    self._conn.execute(
+                        "DELETE FROM session_prefix WHERE digest NOT IN "
+                        "(SELECT digest FROM session_prefix "
+                        " ORDER BY seen_ts DESC LIMIT 4096)")
+                except sqlite3.Error:
+                    pass
 
     def _reader(self) -> sqlite3.Connection:
         """每线程一个只读连接, 避免与写锁争用。"""
@@ -5049,8 +5170,9 @@ def main():
                     choices=["conv", "prefix", "first-user", "off"],
                     default=os.environ.get("PROXY_SESSION_MODE", "conv"),
                     help="缓存命名空间的定键方式: conv=按客户端的 "
-                         "X-Conversation-ID (默认, 重启与内容改写都不换键, "
-                         "没带这个头时自动退回 prefix); prefix=按消息指纹 "
+                         "X-Conversation-ID (默认, 重启与内容改写都不换键; "
+                         "没带这个头时退回 prefix, 并靠库里的前缀摘要让它在"
+                         "重启后也能认回同一个会话); prefix=按消息指纹 "
                          "最长前缀 (老行为); first-user=按前三条消息; "
                          "off=每次新键。")
     ap.add_argument("--max-sessions", type=int, default=1024)
@@ -5180,7 +5302,11 @@ def main():
                          (PROTO_MESSAGES, UPSTREAM_MESSAGES)):
         Handler.route[_proto] = _upstream_route(UPSTREAM, Handler.pool, _url)
     Handler.cache_diag = CacheDiag()
-    Handler.registry = cls(max_entries=args.max_sessions, strip=not args.no_strip)
+    # 前缀摘要落盘只对"键由内容决定"的模式有用: conv/first-user 的键是
+    # header 的纯函数, 重启本来就不变; off 每次新键, 记了也没有下一轮。
+    Handler.registry = cls(
+        max_entries=args.max_sessions, strip=not args.no_strip,
+        spool=store if args.session_mode in ("conv", "prefix") else None)
 
     # 日志落文件: 长时间挂着运行时, 控制台内容会被刷掉, 事后无法复盘。
     # RotatingLog 带大小上限与轮转 —— 常驻进程不设上限会一直长到写满磁盘,

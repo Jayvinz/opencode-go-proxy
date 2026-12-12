@@ -33,6 +33,7 @@ FILES = [
     "scripts/ci_cache_diag.py",
     "scripts/ci_lineage_hint.py",
     "scripts/ci_conv_key.py",
+    "scripts/ci_session_spool.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]
