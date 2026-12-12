@@ -1328,9 +1328,11 @@ def _media_digest(url: str) -> str:
 # 吃到缓存 —— 如果子代理拿到的是压缩摘要, 对上了键也白对)。
 # 只取前 8 位: 够区分不同会话, 又不把完整 id 落进日志。
 _LINEAGE_HEADERS = (
-    ("X-Conversation-ID", "conv"),
-    ("X-Parent-Conversation-ID", "par"),
-    ("X-Agent-Type", "agent"),
+    # (header, 标签, 截断长度)。agent 给 12: 实测有 "compacting"/"compaction"
+    # 这种比 8 个字符长的取值, 截到 8 会变成 "compacti", 分不清是哪个。
+    ("X-Conversation-ID", "conv", 8),
+    ("X-Parent-Conversation-ID", "par", 8),
+    ("X-Agent-Type", "agent", 12),
 )
 # 压缩是缓存 miss 的头号嫌疑: 客户端一旦压缩, 前缀被重写, 整段重读。
 _COMPACT_HEADERS = ("X-Compaction", "X-Context-Compacted")
@@ -1345,7 +1347,7 @@ def _lineage_hint(headers) -> str:
     if headers is None:
         return ""
     out = []
-    for name, tag in _LINEAGE_HEADERS:
+    for name, tag, cap in _LINEAGE_HEADERS:
         try:
             v = headers.get(name)
         except Exception:
@@ -1353,7 +1355,7 @@ def _lineage_hint(headers) -> str:
         if isinstance(v, str):
             v = v.strip()
             if v:
-                out.append(f"{tag}={v[:8]}")
+                out.append(f"{tag}={v[:cap]}")
     for name in _COMPACT_HEADERS:
         try:
             if (headers.get(name) or "").strip():
@@ -1362,6 +1364,29 @@ def _lineage_hint(headers) -> str:
         except Exception:
             pass
     return " ".join(out)
+
+
+def _affinity(headers) -> str:
+    """客户端声明的会话归属 id, 用作**缓存命名空间**。
+
+    WorkBuddy 每个模型请求都带 X-Conversation-ID (实测 100%), 同一个会话内
+    恒定。所以它是我们能拿到的最稳定的"这段历史属于谁"的信号, 比拿消息
+    指纹现算可靠得多: 指纹一变 (改图 / system-reminder 改写 / 工具结果重排)
+    就换命名空间, 上游那整段缓存立刻读不到; 而 conv 不会变。
+
+    原生 opencode 客户端不发这个头, 返回空串, 调用方回退到指纹模式。
+    """
+    if headers is None:
+        return ""
+    try:
+        v = headers.get("X-Conversation-ID")
+    except Exception:          # 诊断信息不值得让请求失败
+        return ""
+    if not isinstance(v, str):
+        return ""
+    v = v.strip()
+    # UUID 是 36 字符; 留 128 只是防御异常客户端把整个 header 塞进来。
+    return v[:128]
 
 
 def _scan_modalities(messages) -> dict:
@@ -1984,9 +2009,14 @@ class SessionRegistry:
             return ()
         return tuple(self._sig_of(m) for m in messages if isinstance(m, dict))
 
-    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+    def resolve(self, sig: tuple, model: str = "",
+                affinity: str = "") -> tuple[str, int]:
         """会话 ID 必须跨模型稳定: 同一对话切换模型时, 前缀仍应复用。
         因此 model 不参与指纹, 只在完全空消息时用于兜底。
+
+        affinity 是客户端的 X-Conversation-ID, 这里**故意不用** —— 本类就是
+        "指纹即键"的老行为, 保留它是为了让 --session-mode prefix 继续可对照。
+        需要用它的子类见 ConvRegistry。
 
         性能: 原实现每请求在全局锁内线性扫全部记录, 1024 条时单次 0.17ms,
         锁内排队后放大到 2.69ms (实测)。改为按首消息哈希分桶:
@@ -2041,8 +2071,37 @@ class SessionRegistry:
                     "reused": self.reused}
 
 
+class ConvRegistry(SessionRegistry):
+    """按客户端会话 id (X-Conversation-ID) 定键: 键是 header 的纯函数。
+
+    为什么需要这一档: 上游按 sid 分缓存命名空间, 而 sid 原来是"消息指纹
+    算出来的" —— 于是重启 (内存表失忆) 和内容改写 (改图 / system-reminder
+    改写 / 工具结果重排) 都会换键, 同一段对话被判成全新对话, 整段全价重读。
+    实测账: 一次部署重启, 三个活跃会话就 $0.0446; 12-12 的 27 次冷启动里
+    77% 属于"内容改写导致键漂移", 而不是真的换了对话。
+
+    改成 conv 之后:
+      - 重启不换键 (纯函数, 不查内存表);
+      - 历史中间某条被改写也不换键, 上游缓存里没被改到的那段前缀仍然命中;
+      - 子代理 / team / 压缩是新对话 (新 conv + 全新内容), 仍然冷 —— 那是
+        内容本身的问题, 换键救不了, 也不该救。
+
+    前缀匹配照旧跑: 它不再决定 sid, 但 match_len 是面板与诊断的口径。
+    因此 new_sessions / reused 在模式下是"记录级"计数, 不等于命名空间数。
+    """
+
+    def resolve(self, sig: tuple, model: str = "",
+                affinity: str = "") -> tuple[str, int]:
+        if not affinity:
+            # 没带这个头的客户端 (原生 opencode / curl / 测试) 行为完全不变。
+            return super().resolve(sig, model, affinity)
+        _base_sid, mlen = super().resolve(sig, model, affinity)
+        return "ses_" + _sha("conv:" + affinity, 32), mlen
+
+
 class FirstUserRegistry(SessionRegistry):
-    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+    def resolve(self, sig: tuple, model: str = "",
+                affinity: str = "") -> tuple[str, int]:
         head = sig[:3]
         if not head:
             return "ses_" + _sha("empty:" + model, 32), 0
@@ -2052,7 +2111,8 @@ class FirstUserRegistry(SessionRegistry):
 
 
 class OffRegistry(SessionRegistry):
-    def resolve(self, sig: tuple, model: str = "") -> tuple[str, int]:
+    def resolve(self, sig: tuple, model: str = "",
+                affinity: str = "") -> tuple[str, int]:
         with self._lock:
             self.new_sessions += 1
         return "ses_" + _sha(str(time.time_ns()) + model, 32), 0
@@ -4132,7 +4192,8 @@ class Handler(BaseHTTPRequestHandler):
 
         sid, _ = self.registry.resolve(
             self.registry.build_sig(_messages_view(body)),
-            str(body.get("model") or ""))
+            str(body.get("model") or ""),
+            _affinity(self.headers))
         up_key, _kid, _caller, key_err, _entry, key_status =             self._acquire_upstream(sid)
         if not up_key:
             self._err(key_status or 401, key_err,
@@ -4503,7 +4564,9 @@ class Handler(BaseHTTPRequestHandler):
             sig = ()
         else:
             sig = self.registry.build_sig(view)
-            sid, mlen = self.registry.resolve(sig, model)
+            # 客户端声明的会话归属: ConvRegistry 用它定键 (纯函数, 重启/
+            # 改写都不换命名空间); 其余模式忽略它, 行为与改动前一致。
+            sid, mlen = self.registry.resolve(sig, model, _affinity(self.headers))
 
         # 凭据: 先过访问鉴权, 再决定用哪个上游 key。
         # 必须放在会话 id 之后 —— 负载均衡模式按会话做粘性映射, 挑 key
@@ -4982,8 +5045,14 @@ def main():
                          "此时必须配置 PROXY_ACCESS_KEYS, 否则任何人都能"
                          "用你的默认 key 花你的额度")
     ap.add_argument("--db", default=os.environ.get("METRICS_DB", DEFAULT_DB))
-    ap.add_argument("--session-mode", choices=["prefix", "first-user", "off"],
-                    default="prefix")
+    ap.add_argument("--session-mode",
+                    choices=["conv", "prefix", "first-user", "off"],
+                    default=os.environ.get("PROXY_SESSION_MODE", "conv"),
+                    help="缓存命名空间的定键方式: conv=按客户端的 "
+                         "X-Conversation-ID (默认, 重启与内容改写都不换键, "
+                         "没带这个头时自动退回 prefix); prefix=按消息指纹 "
+                         "最长前缀 (老行为); first-user=按前三条消息; "
+                         "off=每次新键。")
     ap.add_argument("--max-sessions", type=int, default=1024)
     ap.add_argument("--no-strip", action="store_true")
     ap.add_argument("--no-sync", action="store_true", help="启动时不拉模型目录")
@@ -5093,7 +5162,8 @@ def main():
         if n:
             print(f"[proxy] 模型目录已同步 {n} 个")
 
-    cls = {"prefix": SessionRegistry, "first-user": FirstUserRegistry,
+    cls = {"conv": ConvRegistry,
+           "prefix": SessionRegistry, "first-user": FirstUserRegistry,
            "off": OffRegistry}[args.session_mode]
 
     Handler.key_pool = key_pool

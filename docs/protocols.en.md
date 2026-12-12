@@ -96,6 +96,45 @@ messages, then run through one prefix fingerprint:
 Retries, stop-and-resend and regeneration all keep the prefix, so the sid stays;
 only a changed `tool_call id` inside the history forks it.
 
+### 5.1 The default key is now the client's `X-Conversation-ID`
+
+The fingerprint scheme has a structural flaw: **the fingerprint is the key**.
+Upstream partitions its cache by sid, so "the fingerprint changed" means "this
+is a different conversation" and the whole prompt is billed again. The two
+changes that hit most often have nothing to do with the conversation itself:
+
+- **Restarts.** The prefix table lives only in memory (`_records`, 1024 entries).
+  After a restart the first request of every active conversation mints a new
+  key. Measured: one deploy restart cost **$0.0446** across three sessions.
+- **History edits.** Re-encoding an image, rewriting a `system-reminder`,
+  reordering tool output — any of them changes an early fingerprint, the prefix
+  collapses to the fork point, and the key changes with it. On 2026-12-12, 77%
+  of the 27 cold starts were this.
+
+WorkBuddy sends `X-Conversation-ID` on every model request and it is constant
+within a conversation, so `--session-mode conv` is the default:
+
+```
+sid = "ses_" + sha256("conv:" + X-Conversation-ID)[:32]
+```
+
+A pure function — a restart no longer forgets, and editing the middle of a
+history no longer moves the namespace (the untouched prefix still hits).
+Prefix matching still runs; it just no longer decides the sid, and `match_len`
+is still reported.
+
+Three boundaries, all of them important:
+
+- Clients that do not send the header (native opencode, curl, the mock upstream)
+  fall back to `prefix` and behave byte-for-byte as before.
+- **`X-Parent-Conversation-ID` is deliberately not used as the key.** Subagent,
+  team and compaction requests carry it, but their first message is their own
+  system prompt, so the parent's cache cannot serve them (measured: a subagent's
+  first turn of 24,822 tokens matches 512). Pointing them at the parent would
+  only evict the parent's warm cache.
+- Subagent, team and compaction still start cold — the content is new, and no
+  key can fix that. It is a design cost, not a keying bug.
+
 ## 6. Upstream limits (not ours, but you will meet them)
 
 | Limit | Symptom |

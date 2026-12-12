@@ -648,7 +648,14 @@ python proxy.py [options]
                                                          env HOST; 0.0.0.0 = LAN)
   --db PATH             SQLite path                    (default ./metrics.db)
   --log-file PATH       cache diagnosis log            (default: console only)
-  --session-mode MODE   prefix | first-user | off      (default prefix)
+  --session-mode MODE   conv | prefix | first-user | off  (default conv,
+                                                         env PROXY_SESSION_MODE)
+                        How the cache namespace is keyed: conv = the client's
+                        X-Conversation-ID (a pure function, so restarts and
+                        history edits keep the key; falls back to prefix when
+                        the header is absent); prefix = longest message
+                        fingerprint prefix (old behaviour); first-user = first
+                        three messages; off = a new key every time
   --max-sessions N      fingerprint ring size          (default 1024)
   --no-strip            don't normalize volatile text in fingerprints
   --no-sync             skip model catalog sync at startup
@@ -673,6 +680,7 @@ python proxy.py [options]
 | `PORT`, `HOST` | listen port and bind address |
 | `METRICS_DB` | SQLite path |
 | `PROXY_LOG`, `PROXY_LOG_MODE` | log file and `prod` / `debug` |
+| `PROXY_SESSION_MODE` | same as `--session-mode`, default `conv` |
 | `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS` | override upstream endpoints |
 
 At least one upstream key is required for `/v1` to work — clients cannot supply

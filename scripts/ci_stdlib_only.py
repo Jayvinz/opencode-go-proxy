@@ -32,6 +32,7 @@ FILES = [
     "scripts/ci_money_format.py",
     "scripts/ci_cache_diag.py",
     "scripts/ci_lineage_hint.py",
+    "scripts/ci_conv_key.py",
     "scripts/autostart.py",
     "scripts/ci_autostart.py",
 ]

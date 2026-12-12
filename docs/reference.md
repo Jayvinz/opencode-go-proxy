@@ -579,7 +579,14 @@ python proxy.py [选项]
                                                   HOST; 0.0.0.0 = 局域网可访问)
   --db PATH             SQLite 路径               (默认 ./metrics.db)
   --log-file PATH       缓存诊断日志              (默认只输出到控制台)
-  --session-mode MODE   prefix | first-user | off (默认 prefix)
+  --session-mode MODE   conv | prefix | first-user | off
+                                                  (默认 conv, 环境变量
+                                                   PROXY_SESSION_MODE)
+                        缓存命名空间怎么定: conv=按客户端的
+                        X-Conversation-ID (纯函数, 重启和内容改写都不换键,
+                        没带这个头时自动退回 prefix); prefix=按消息指纹
+                        最长前缀 (老行为); first-user=按前三条消息;
+                        off=每次新键
   --max-sessions N      指纹环大小                (默认 1024)
   --no-strip            指纹中不归一化易变文本
   --no-sync             启动时不拉模型目录
@@ -604,6 +611,7 @@ python proxy.py [选项]
 | `PORT`、`HOST` | 监听端口与绑定地址 |
 | `METRICS_DB` | SQLite 路径 |
 | `PROXY_LOG`、`PROXY_LOG_MODE` | 日志文件与 `prod` / `debug` |
+| `PROXY_SESSION_MODE` | 同 `--session-mode`，默认 `conv` |
 | `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` | 覆盖上游地址 |
 
 至少配一个上游 key，否则 `/v1` 不可用 —— 客户端不能自带。
