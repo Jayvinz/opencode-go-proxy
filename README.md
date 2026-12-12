@@ -2,14 +2,17 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Expose any OpenCode Go model as a standard OpenAI-compatible endpoint — including
-the `x-opencode-session` header that no client form can send — plus a local
-dashboard for tokens, cost, latency and prompt-cache hit rate.
+Forward OpenCode Go's three protocols as they are — OpenAI chat, OpenAI
+Responses, Anthropic Messages, each to its own native endpoint, with nothing
+translated between them — adding the `x-opencode-session` header no client form
+can send, plus a local dashboard for tokens, cost, latency and cache hit rate.
 
 Zero dependencies · one file · Python 3.8+
 
 ```
-Your client ──▶ http://127.0.0.1:45104/v1/chat/completions ──▶ opencode.ai
+Your client ──▶ /v1/chat/completions ─┐
+            ──▶ /v1/responses        ─┼──▶ opencode.ai
+            ──▶ /v1/messages         ─┘
                         │
                         ├─ dashboard  http://127.0.0.1:45104/
                         └─ metrics    metrics.db (SQLite, survives restarts)
@@ -25,8 +28,9 @@ through its "custom provider" form.
 That form offers three fields — base URL, API key, model id — and nowhere to put
 a request header. OpenCode Go requires one: `x-opencode-session`. So the
 connection cannot be made at all. The payload was never the problem: both sides
-speak HTTP + JSON with the same OpenAI schema, so a body can be forwarded
-byte-for-byte. What is missing lives strictly in the headers.
+speak HTTP + JSON, so a body can be forwarded byte-for-byte — each of the three
+protocols has its own native endpoint upstream, and nobody has to translate into
+anyone else's shape. What is missing lives strictly in the headers.
 
 The header does two separate jobs, and it is worth keeping them apart:
 
@@ -34,6 +38,11 @@ The header does two separate jobs, and it is worth keeping them apart:
 |---|---|---|
 | **Admission** | whether the upstream serves the request | nothing works — you cannot connect at all |
 | **Cost** | whether consecutive turns share a cached prefix | 0% cache hit, roughly **5–25×** the necessary spend |
+
+> That 5–25× applies to chat and responses, whose upstream cache is keyed by
+> session. `messages` caches per `cache_control` breakpoint, so a new session
+> costs nothing there — see the
+> [protocol comparison](docs/protocols.md#4-where-the-cache-actually-lives-the-least-intuitive-part).
 
 So a process has to sit in the middle: receive the request, attach the header,
 issue it upstream, stream the answer back. That is the whole project — the exact

@@ -2,14 +2,16 @@
 
 [English](README.md) · **简体中文**
 
-把任意 OpenCode Go 模型包装成标准的 OpenAI 兼容接口 —— 补上客户端表单填不进去的
-`x-opencode-session` —— 并附带一个本地看板，显示 token、费用、延迟与提示词缓存
-命中率。
+把 OpenCode Go 的三套协议原样转发出去 —— OpenAI chat、OpenAI Responses、
+Anthropic Messages，各走各的原生端点，不做协议互转 —— 补上客户端表单填不进去的
+`x-opencode-session`，并附一个本地看板：token、费用、延迟、提示词缓存命中率。
 
 零依赖 · 单文件 · Python 3.8+
 
 ```
-你的客户端 ──▶ http://127.0.0.1:45104/v1/chat/completions ──▶ opencode.ai
+你的客户端 ──▶ /v1/chat/completions ─┐
+           ──▶ /v1/responses        ─┼──▶ opencode.ai
+           ──▶ /v1/messages         ─┘
                         │
                         ├─ 看板     http://127.0.0.1:45104/
                         └─ 指标库   metrics.db (SQLite, 重启不丢)
@@ -23,8 +25,8 @@
 
 那个表单只有三个字段 —— 接口地址、API key、模型名 —— 没有任何地方能加一个请求头。
 而 OpenCode Go 要求带 `x-opencode-session`，所以**根本接不上**。请求体从来不是问题：
-两边都是 HTTP + JSON、同一套 OpenAI schema，body 可以逐字节送过去；缺的东西严格
-只存在于请求头里。
+两边都是 HTTP + JSON，body 可以逐字节送过去（三套协议各自都有原生端点，不需要谁翻译
+成谁）；缺的东西严格只存在于请求头里。
 
 这个头干两件不同的事，值得分开看：
 
@@ -32,6 +34,10 @@
 |---|---|---|
 | **入场** | 上游是否服务这个请求 | 全都不通 —— 压根接不上 |
 | **计费** | 相邻轮次能否共用同一段缓存前缀 | 命中率 0%，约为必要花费的 **5–25 倍** |
+
+> 上表的「5–25 倍」只对 chat / responses 成立 —— 它们的上游缓存按 session 命名。
+> `messages` 按 `cache_control` 断点的内容走，换 session 不丢缓存，见
+> [三协议对照](docs/protocols.zh-CN.md#4-缓存归属最反直觉的一条)。
 
 所以必须有个进程夹在中间：接下一个请求、把头加上、发给上游、再把回答流式转回来。
 整个项目就这一件事 —— 具体加了哪几个头、会话 id 怎么算出来的，见
