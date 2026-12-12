@@ -71,7 +71,7 @@ jobs:
             # and .env.example is how a new user learns what to configure.
             cp -r proxy.py analyze_cache.py bench.py bench_live.py \
                   mock_upstream.py mock_cache_upstream.py \
-                  README.md README.zh-CN.md LICENSE scripts \
+                  README.md README.en.md LICENSE scripts \
                   "build/${name}/"
             cp .env.example .gitattributes .gitignore "build/${name}/"
             # Nothing generated locally should ever ship.
@@ -123,5 +123,5 @@ jobs:
             python scripts/autostart.py uninstall
             ```
 
-            See `README.md` / `README.zh-CN.md` for keys, access gating and
+            See `README.md` (Chinese) / `README.en.md` for keys, access gating and
             cache diagnostics. `SHA256SUMS.txt` covers every asset.

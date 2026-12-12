@@ -1,35 +1,34 @@
-# Reference
+# 参考手册
 
-Details moved out of the [README](../README.md) to keep it readable: the full
-key-pool and deployment rules, how the prefix cache works and how to read its
-log, the long troubleshooting notes, performance numbers, security notes, the
-complete CLI, and how the test suite is built.
+[English](reference.en.md) · **简体中文**
 
-The short version — install it, connect a client, read the dashboard — is in the
-[README](../README.md).
+这些内容从 [README](../README.md) 里搬出来，以免首页太长：上游 key 池与
+部署的完整规则、前缀缓存的原理和日志怎么看、故障排查的详细说明、性能数据、
+安全说明、完整命令行参数，以及测试体系是怎么搭的。
+
+只想跑起来、接上客户端、看懂看板的话，看 [README](../README.md) 就够了。
 
 ## Contents
 
-- [The three protocols, side by side](protocols.md) — chat / responses / messages differences
-- [How the header is attached](#how-the-header-is-attached)
-- [Upstream API keys](#upstream-api-keys)
-- [Deployment: port, bind, access](#deployment-port-bind-access)
-- [Prompt caching](#prompt-caching)
-- [Logs and reports](#logs-and-reports)
-- [Troubleshooting](#troubleshooting)
-- [Performance](#performance)
-- [Security](#security)
-- [Limitations](#limitations)
-- [CLI and environment](#cli-and-environment)
-- [Development and testing](#development-and-testing)
-- [Contributing](#contributing)
+- [三协议对照与实测](protocols.md) —— chat / responses / messages 的差异
+- [请求头是怎么加上的](#请求头是怎么加上的)
+- [上游 API Key](#上游-api-key)
+- [部署与访问控制](#部署与访问控制)
+- [提示词缓存](#提示词缓存)
+- [日志与报告](#日志与报告)
+- [故障排查](#故障排查)
+- [性能](#性能)
+- [安全说明](#安全说明)
+- [已知限制](#已知限制)
+- [命令行与环境变量](#命令行与环境变量)
+- [开发与测试](#开发与测试)
+- [参与贡献](#参与贡献)
 
 ---
 
-## How the header is attached
+## 请求头是怎么加上的
 
-Every outgoing header is assembled from scratch, and the session id is derived
-locally:
+每个出站请求头都从零拼，会话 id 也在本地算出来：
 
 ```python
 headers = {
@@ -43,235 +42,208 @@ headers = {
 }
 ```
 
-Three things make that work:
+三件事让它成立：
 
-1. **The id is derived, not invented.** A prefix-chain fingerprint over the
-   message list produces one id per conversation, held stable across turns and
-   across model switches. This is the part that is easy to get wrong: a fresh
-   `uuid4()` per request looks perfectly reasonable in a log and still hits 0%,
-   because it tells the upstream that every turn is a new conversation.
-2. **It is set on the retry path too.** When a dead key hands the same request to
-   the next one, the headers are rebuilt with the same `sid` — a key rotation
-   must not look like a new conversation, or it would throw away the prefix it
-   was supposed to preserve.
-3. **The header set replaces, never merges.** Nothing from the incoming request
-   is copied through. Merging the client's `Accept-Encoding: gzip` would silently
-   undo `identity` (deltas arrive in blocks instead of as they are written);
-   merging its `Authorization` would put the access password on the wire to the
-   upstream. The incoming request is read for three things only: `Authorization`
-   for the gate, `Content-Type` and `Content-Length` to validate and read the
-   body.
+1. **id 是推出来的，不是随手编的。** 对 messages 做前缀链指纹，一段对话得出一个
+   id，并且跨轮次、跨模型切换保持不变。这里最容易做错：每个请求塞一个新
+   `uuid4()`，日志上看着毫无问题，命中率照样是 0 —— 那等于告诉上游「每一轮都是
+   新对话」。
+2. **重试换 key 时也照带。** 一个 key 失效、同一个请求交给下一个 key 时，头会连同
+   同一个 `sid` 重新拼一遍 —— 换 key 不该看起来像换了段对话，否则正好把要保住的
+   前缀扔掉。
+3. **整套头是替换，不是合并。** 进来的请求头一个都不透传。把客户端的
+   `Accept-Encoding: gzip` 合并进去，`identity` 就悄悄失效了（delta 变成一阵一阵
+   地到）；把它的 `Authorization` 合并进去，等于把访问口令发到上游线上。进来的
+   请求只被读三样：`Authorization`（鉴权）、`Content-Type` 与 `Content-Length`
+   （校验并读取 body）。
 
-The remaining headers are fixed rather than forwarded — `Accept` states SSE
-explicitly so the upstream does not answer with a buffered JSON body that has to
-be drained first, and `User-Agent` is pinned so the upstream sees one stable
-client identity no matter which SDK is in use.
+其余几个头也是写死而不是转发的 —— `Accept` 明确声明 SSE，免得上游回一个先得整体
+读出来的缓冲 JSON；`User-Agent` 固定下来，这样不管用哪个 SDK，上游看到的都是同一个
+客户端身份。
 
-### What it costs
+### 代价
 
-This is not a transparent pass-through, and it should not be described as one. A
-header a client might legitimately want to send — a trace id, an organisation id,
-a custom `OpenAI-Beta` flag — does not survive the hop. If you need one to reach
-the upstream, it has to be added to the dict above.
+它不是透明透传，也不该被说成透明透传。客户端本来可能想带的头 —— trace id、组织
+id、某个自定义的 `OpenAI-Beta` 开关 —— 都过不了这一跳。真需要送到上游，就得加进
+上面那个字典。
 
 ---
 
-## Upstream API keys
+## 上游 API Key
 
-### One key
+### 单个 key
 
 ```bash
 OPENCODE_API_KEY=oc_sk_xxxx
 ```
 
-### Several keys
+### 多个 key
 
-One key is fine until it runs out mid-day. The proxy can hold several and
-rotate them, with either of two policies (`--key-mode` / `OPENCODE_KEY_MODE`):
+一个 key 够用，直到它在中途被用完。代理可以同时持有多个 key，按两种策略轮换
+（`--key-mode` / `OPENCODE_KEY_MODE`）：
 
-| Mode | Behaviour | Use when |
+| 模式 | 行为 | 适合 |
 |---|---|---|
-| `serial` (default) | always use the first available key in config order; move to the next only when one is exhausted | each key has a monthly allowance you want to burn down one at a time |
-| `balance` | hash the **session id** onto a key (rendezvous hashing) | you want throughput from several accounts without hurting the cache |
+| `serial`（默认） | 永远先用配置里的第一个，用尽才换下一个 | 每个号有月度额度，想一个一个烧完 |
+| `balance` | 按**会话 id** 哈希固定到某个 key（rendezvous 哈希） | 想用多个号叠吞吐，又不想伤缓存 |
 
-`balance` is deliberately **not** round-robin. Upstream caching is a *prefix*
-cache, so a conversation that switches keys mid-way loses the entire prefix and
-pays 5–25× more for that turn. Rendezvous hashing pins a session to one key, and
-when a key drops out only the sessions that were on it move; every other
-conversation stays where it was.
+`balance` 故意**不是**轮询。上游是**前缀缓存**，一个会话中途换 key 等于换掉
+整段前缀，那一轮费用会涨 5–25 倍。rendezvous 哈希让会话固定在一个 key 上；
+某个 key 掉线时，只有原本落在它上面的会话会迁移，其他会话原地不动。
 
-Configure in `.env` (comma separated, `label=key` optional, no limit on count):
+在 `.env` 里配置（逗号分隔，`label=key` 里的 label 可省，数量不限）：
 
 ```bash
 OPENCODE_API_KEYS=main=oc_sk_aaaa, backup=oc_sk_bbbb, spare=oc_sk_cccc
 OPENCODE_KEY_MODE=serial
 ```
 
-`.env` is parsed one line per variable, so the whole list has to stay on a single
-line — wrapping it turns the second line into an unrelated variable and those
-keys are dropped without a warning. A literal newline is accepted only when the
-variable is set from a shell or CI (`_split_key_specs` splits on commas *and*
-newlines for that reason).
+`.env` 是一行一个变量的，所以整串必须写在同一行 —— 折行会把第二行当成另一个变量，
+那几个 key 会被静默丢掉。真正的换行只在变量由 shell 或 CI 直接设置时才生效
+（`_split_key_specs` 同时按逗号和换行切分，正是为了这种场景）。
 
-The label is what the dashboard shows; it must be 1–32 characters of letters,
-digits, `_`, `.` or `-`. Keys can themselves contain `=` (base64 padding), so the
-`label=key` split is conservative — it only triggers when the prefix looks like a
-label, what follows is long enough to be a key, and does not itself start with
-`=`. Otherwise the whole string is the key.
+label 就是面板上显示的名字，只能是 1–32 个字母、数字、`_`、`.` 或 `-`。key 本身
+可能带 `=`（base64 补齐），所以 `label=key` 的切分很保守 —— 只有「前缀像标签、
+后半段足够长、且后半段不以 `=` 开头」时才当分隔符；其余情况整串都是 key，
+`oc_sk_abc==` 不会被切坏。
 
-Or on the command line, repeatable:
+也可以在命令行上给，可重复：
 
 ```bash
 python3 proxy.py --api-keys main=oc_sk_aaaa --api-keys backup=oc_sk_bbbb \
                  --api-keys spare=oc_sk_cccc
 ```
 
-`OPENCODE_API_KEY` still works and is treated as a one-key pool, so existing
-setups are unaffected.
+原有的 `OPENCODE_API_KEY` 仍然有效，会被当成「只有一个 key 的池」，老配置不受
+影响。
 
-### Eviction is decided by the upstream, not guessed
+### 淘汰由上游判决，不靠猜
 
-| Upstream says | State | What happens |
+| 上游返回 | 状态 | 处理 |
 |---|---|---|
-| `402`, or `429` whose body mentions quota / balance / credit | `exhausted` | long cooldown: 15 min, doubling to 6 h |
-| `429` without those words | `cooling` | short cooldown: 20 s, doubling to 10 min |
-| `401`, or `403` without quota wording | `invalid` | 6 h cooldown |
-| anything else (`5xx`, timeouts, disconnects) | unchanged | the upstream is having a bad day, not the key |
+| `402`，或错误体里提到 quota / balance / credit 的 `429` | `exhausted` 额度耗尽 | 长冷却：15 分钟起，逐次翻倍到 6 小时 |
+| 不含上述字样的 `429` | `cooling` 限流冷却 | 短冷却：20 秒起，逐次翻倍到 10 分钟 |
+| `401`，或不含额度字样的 `403` | `invalid` 无效 | 冷却 6 小时 |
+| 其他（`5xx`、超时、断连） | 不变 | 是上游出问题了，不是 key 的问题 |
 
-An expired cooldown is not instantly "healthy": the key becomes *pending*, gets
-one trial request, and returns to `active` only if that request succeeds. A
-second failure earns a longer cooldown. State is persisted in `metrics.db`, so
-restarting the proxy does not resurrect a key the upstream already rejected.
+冷却到期的 key 不会立刻被当成健康：它会进入**待验证**，只放行一次试探请求，
+成功才转回 `active`，再失败就换更长的冷却。状态会持久化进 `metrics.db`，
+重启不会把一个已被上游拒绝的 key 重新复活。
 
-A request that lands on a dead key is retried on the next one **within the same
-request**. That is safe here because `401/402/403/429` all happen before the
-upstream generates anything — no tokens are billed twice. Attempts are capped at
-`min(3, pool size)`, so a fully dead pool fails fast instead of hammering the
-upstream. With more than three keys configured, one request walks at most three
-of them; the rest are reached by later requests.
+请求撞到失效的 key 时，会在**同一次请求内**换下一个 key 重试。这里安全的原因
+是 `401/402/403/429` 都发生在生成之前，上游没有产出 token，不会二次计费。
+换 key 的次数上限是 `min(3, 池子大小)`，全挂的池子快速失败，而不是把上游打满。
+配了三个以上 key 时，单次请求最多只走其中三个，其余的由后续请求用到。
 
-### The key never comes from the client
+### 上游 key 不从客户端来
 
-This rule is absolute: `X-Upstream-Key` and similar headers are ignored
-outright, and `Authorization` is not an upstream key in any mode. Every outgoing
-header is built from scratch — see
-[How the header is attached](#how-the-header-is-attached) — so there is no path
-by which a client value could become one.
+这条规则没有例外：`X-Upstream-Key` 这类头一律忽略，`Authorization` 在任何
+模式下都不是上游 key。出站的每一个头都是从零拼的（见
+[请求头是怎么加上的](#请求头是怎么加上的)），所以不存在任何路径能让客户端的值变成
+上游 key。
 
-Why so strict — once a client can bring its own key, `Authorization` means two
-different things depending on configuration. The failure modes are ugly: the
-access password gets forwarded upstream (leaking it), or the key pool silently
-goes unused. One meaning is worth more than the flexibility.
+为什么这么死板 —— 一旦允许客户端带 key，`Authorization` 在不同配置下就有了
+两种含义，失败方式都很难看：访问口令被转发到上游（泄露），或者多 key 池悄悄
+没被用上。一个含义比那点灵活性值钱。
 
-Rules, in order:
+顺序固定：
 
-1. Every request is served by a key from the server pool.
-2. If the pool is empty the request gets `503` with a clear message. That is a
-   server misconfiguration, not a client problem, and the status code says so.
-3. If access gating is on, a valid password is required first; wrong or missing
-   gets `401`.
+1. 每个请求都由服务端池里的 key 服务。
+2. 池子空着就返回 `503` 并说明原因。这是服务端没配置，不是客户端的问题，
+   状态码也如实体现这一点。
+3. 如果开了访问鉴权，先要过口令这一关；错误或缺失返回 `401`。
 
-**The key format is never validated.** The upstream may be any
-OpenAI-compatible service, and the key format is defined by *that* service. A
-bad key reveals itself as the upstream's own `401`, passed through verbatim.
+**这里从不校验 key 的格式。** 上游可能是任意 OpenAI 兼容服务，key 长什么样由
+**那个服务**决定，在这里判断只会产生假阴性。key 不对就是上游返回 `401`，
+代理如实透传，你看到的是上游的原话。
 
-> **Upgrading:** if clients were configured with their own `oc_sk_...` key (or
-> an `X-Upstream-Key` header), those values are now ignored rather than used.
-> Move the key into `.env`. An empty pool answers `503` instead of quietly
-> looking healthy.
+> **升级提示**：以前在客户端里填过上游 `oc_sk_...`（或发过 `X-Upstream-Key`）
+> 的，那些值现在会被忽略而不是被使用。请把 key 挪到 `.env`。池子空着时返回
+> `503`，不会再有「看起来正常但请求全挂」的中间状态。
 
-### In the dashboard
+### 面板上
 
-A **Upstream Key** table shows each key's masked form, state, cooldown
-countdown, request / token / allowance totals, last used time and last error,
-with enable/disable buttons. The request table gains a `Key` column, and the
-toolbar filter narrows records — and the CSV export — to a single key.
+新的 **上游 Key** 表列出每个 key 的掩码、状态、冷却倒计时、请求/token/额度
+用量、最近使用时间与最近错误，并带启用/停用按钮。请求明细多了一列 `Key`，
+工具栏的筛选（以及 CSV 导出）可以只看某个 key。
 
 ---
 
 ---
 
-## Deployment: port, bind, access
+## 部署与访问控制
 
-### Port and bind address
+### 端口与监听地址
 
-Both are configurable. Precedence is command line > environment > default:
+两者都可以配置，命令行 > 环境变量 > 默认值：
 
 ```bash
-python3 proxy.py --port 45104 --host 127.0.0.1     # flags
-PORT=45104 HOST=127.0.0.1 python3 proxy.py         # environment (or .env)
+python3 proxy.py --port 45104 --host 127.0.0.1     # 命令行
+PORT=45104 HOST=127.0.0.1 python3 proxy.py         # 环境变量（.env 里也行）
 ```
 
-| `--host` | Who can reach it | When to use |
+| `--host` | 谁能访问 | 说明 |
 |---|---|---|
-| `127.0.0.1` (default) | this machine only | safest; single-machine use |
-| `0.0.0.0` | every interface, LAN included | sharing with a phone or another box |
-| `192.168.5.13` | that one NIC | pinning a specific adapter |
+| `127.0.0.1`（默认） | 只有本机 | 最安全。单机自用就用它 |
+| `0.0.0.0` | 所有网卡，局域网可访问 | 想让手机、另一台机器用就绑这个 |
+| `192.168.5.13` | 只那一块网卡 | 多网卡时精确指定 |
 
-The default port is **45104**, chosen to be obscure on purpose. `8000`, `8080`,
-`8787` and `3000` are permanent default-port tenants on most developer machines,
-and colliding with one produces nothing but "address already in use" — with no
-hint that some unrelated tool is holding it. 45104 also avoids the 49152+
-ephemeral range, which the OS hands out at random and is therefore more likely to
-be taken. If it is occupied, pass a different `--port`; no code change needed.
-[What happens then](#the-port-is-already-taken).
+默认端口是 **45104**，刻意选的冷门值。`8000`、`8080`、`8787`、`3000` 是各种
+开发工具的常驻默认端口，撞上之后报的只是 "address already in use"，很难联想
+到是别的软件占着。45104 也避开了 49152+ 的临时端口段（那里由系统随机分配，
+更容易被抢）。端口被占用时换一个即可，不用改代码，见
+[端口被占用时](#端口被占用时)。
 
-When bound to a non-loopback address the banner prints the actual LAN address,
-so you can copy it straight into a client:
+绑到非回环地址时，启动横幅会直接打出**本机的局域网地址**，抄给客户端就能用：
 
 ```
 [proxy] 监听     http://192.168.5.13:45104   (v5 / sqlite)
 [proxy] 绑定     0.0.0.0:45104 (对外可访问)
 ```
 
-### Access control
+### 访问鉴权
 
-Because every request spends *your* credit, anyone who can reach the port is
-spending it. If the proxy listens on anything other than localhost
-(`--host 0.0.0.0`), turn on the gate:
+现在每个请求花的都是**你的**额度，所以任何能连上端口的人都在花你的钱。绑到
+127.0.0.1 以外（`--host 0.0.0.0`）时必须打开这一层：
 
 ```bash
 python3 proxy.py --access-key my-secret-token
-# or, equivalently:
+# 等价地：
 PROXY_ACCESS_KEYS=my-secret-token python3 proxy.py
 ```
 
-Now every client must send `Authorization: Bearer my-secret-token`. Multiple
-tokens are allowed — comma or newline separated, `--access-key` may be repeated.
-A wrong or missing token gets `401`, and the message says which.
+之后每个客户端都必须带 `Authorization: Bearer my-secret-token`。支持多个
+口令 —— 用逗号或换行分隔，`--access-key` 也可以重复写。口令错误或缺失返回
+`401`，并在消息里说明原因。
 
-The password is compared locally with `hmac.compare_digest` and is **never
-forwarded upstream**. That is precisely why it must not double as an upstream
-key: a header with two meanings eventually gets sent to the wrong place.
+口令只在本机用 `hmac.compare_digest` 比对，**绝不会被转发给上游**。这也正是
+它不能兼作上游 key 的原因：一个头有两个含义，迟早会被发错地方。
 
-Which surfaces are protected:
+哪些入口受保护：
 
-| Path | Gated |
+| 路径 | 是否鉴权 |
 |---|---|
-| `/v1/chat/completions` | yes |
-| `/v1/responses` | yes — one gate, all three protocols |
-| `/v1/messages` | yes |
-| `/v1/messages/count_tokens` | yes |
-| `/v1/models` | yes — otherwise the cached model list leaks |
-| `/api/*` (dashboard data) | yes |
-| `/` (dashboard page) | no — static HTML, and the browser needs to load it before it can prompt for a password |
-| `/health` | no — liveness probe for reverse proxies and monitors |
+| `/v1/chat/completions` | 是 |
+| `/v1/responses` | 是（同一道闸，三套协议不分开授权） |
+| `/v1/messages` | 是 |
+| `/v1/messages/count_tokens` | 是 |
+| `/v1/models` | 是 —— 否则缓存的模型目录会泄露 |
+| `/api/*`（面板数据） | 是 |
+| `/`（面板页面） | 否 —— 只是静态 HTML，且浏览器得先加载页面才有机会弹口令框 |
+| `/health` | 否 —— 反代和监控的存活探针 |
 
-The three generation endpoints (`chat/completions`, `responses`, `messages`)
-each forward only to their **own** protocol upstream; the proxy never translates
-between protocols, and `count_tokens` follows the messages target. Switching
-protocol is the client's job — see "Same-protocol forwarding only" in the README.
+三条生成端点（`chat/completions`、`responses`、`messages`）各自只转发到**同协议**的
+上游端点，代理不做协议互转；`count_tokens` 跟随 messages 的落点。客户端要换协议，
+是客户端自己换 —— 理由见 README 的「只做同协议转发」一节。
 
-Open the dashboard once as `http://127.0.0.1:45104/?key=my-secret-token`; it
-stores the token in `localStorage` and strips it from the address bar.
+首次打开面板时用 `http://127.0.0.1:45104/?key=my-secret-token`，它会把口令
+存进 `localStorage` 并把它从地址栏清掉。
 
-`--public` forces the gate off, overriding `PROXY_ACCESS_KEYS`. It exists so a
-shared `.env` can carry a token for the deployment that needs it while you keep
-running locally without one.
+`--public` 强制关闭鉴权，覆盖 `PROXY_ACCESS_KEYS`。这样同一份 `.env` 可以给
+需要鉴权的部署带口令，同时你本地不开。
 
-Default is off — right for a localhost tool, and it means upgrading changes
-nothing. Bind to a non-loopback address without it and the startup banner says
-so in four lines:
+默认是关闭的 —— 对本地工具来说是对的，也保证升级不改变既有行为。绑到非回环
+地址又没开它时，启动横幅会用四行把这个风险说明白：
 
 ```
 [proxy] !! 警告: 监听地址是 0.0.0.0, 且未启用下游访问鉴权
@@ -280,19 +252,16 @@ so in four lines:
 [proxy] !! 只想本机用 -> 改回 --host 127.0.0.1
 ```
 
-`scripts/autostart.py install --host 0.0.0.0` goes further and **refuses to
-install** unless `PROXY_ACCESS_KEYS` is in `.env` — it will not leave behind a
-service that only becomes exposed at the next logon.
+`scripts/autostart.py install --host 0.0.0.0` 比这更严格：`.env` 里没有
+`PROXY_ACCESS_KEYS` 时它**直接拒绝安装**，不会留一个「下次登录才暴露」的隐患。
 
-> The firewall is a separate layer. On Windows the first listen on a new port
-> raises an "allow network access" prompt; declining it leaves the port
-> loopback-only. That is the OS, not this proxy.
+> 防火墙另说。Windows 首次监听新端口会弹「是否允许访问网络」，不点允许则只有
+> 本机能连 —— 这是系统层，和代理配置无关。
 
-#### Per-caller accounting
+#### 按调用方分账
 
-With the gate on, the proxy hashes each access password into a short caller id,
-so several people sharing one proxy can still be told apart. No plaintext ever
-reaches the database; with gating off every request is `default`.
+开启访问鉴权后，客户端发来的口令会被哈希成短的 caller 标识（**不存明文**），
+几个人共用一个代理时仍能看清谁用了多少；没开鉴权时所有人都记成 `default`。
 
 ```bash
 curl http://127.0.0.1:45104/api/callers?hours=24
@@ -304,82 +273,76 @@ curl http://127.0.0.1:45104/api/callers?hours=24
   "sessions": 7, "models": 2, "last_ts": 1765365000.2}]
 ```
 
-`caller` is `sha256(token)[:8]`.
+`caller` 就是 `sha256(口令)[:8]`。
 
 ---
 
 ---
 
-## Prompt caching
+## 提示词缓存
 
-Upstream caching is a **prefix cache**: it matches your request against previously
-seen text from the very beginning, block by block. One consequence drives
-everything:
+上游缓存是**前缀缓存**：从你请求的最开头开始，一块一块地匹配以前见过的文本。
+由此推出一条决定一切的结论：
 
-> **Volatile text at the START of your prompt destroys the entire cache.
-> The same text at the END costs almost nothing.**
+> **易变文本放在 prompt 开头，整个缓存全废。
+> 同样的文本放到末尾，几乎不花钱。**
 
-Measured on this proxy with a real upstream:
+在本代理上实测（真实上游）：
 
-| Layout | Cache hit | Cost per turn |
+| 布局 | 缓存命中 | 每轮花费 |
 |---|---|---|
-| `[19:16]` timestamp at the **start** of the system prompt | **0%** | `$2.1771e-04` |
-| identical timestamp at the **end** of the last user message | **96%** | `$1.459e-05` |
+| `[19:16]` 时间戳在 system prompt **开头** | **0%** | `$2.1771e-04` |
+| 同样的时间戳放在最后一条 user 消息**末尾** | **96%** | `$1.459e-05` |
 
-That is a **15× difference** from moving one string.
+挪一个字符串，**差 15 倍**。
 
-Other measured facts:
+其它实测结论：
 
-- Cache granularity is roughly **1k tokens**. Shorter prompts never cache.
-- `cached_tokens` clusters around multiples of 1152, but the block size is not
-  perfectly stable (384 / 896 / 1280 also occur), so don't hardcode it.
-- A healthy long conversation sits at **94–99%** hit rate. Each turn only pays
-  for the newly appended tokens (typically 500–3000).
-- The first turn of any conversation is always a full-price miss. That's
-  unavoidable.
+- 缓存粒度约 **1k token**，更短的 prompt 永远不会命中。
+- `cached_tokens` 多数落在 1152 的整数倍，但块大小并不稳定（384 / 896 / 1280
+  都出现过），所以不要硬编码。
+- 健康的长对话命中率在 **94–99%**，每轮只为新增的那点内容付费（通常 500–3000
+  token）。
+- 任何对话的第一轮必然是全额 miss，这个躲不掉。
 
-### What this proxy does about it
+### 本代理做了什么
 
-It **does not rewrite your prompts.** Content normalization would corrupt
-meaning — replacing a date with a placeholder produces `"Today is \x00, please
-help"`, and forwarding that is worse than a cache miss.
+它**不改写你的 prompt**。内容归一化会破坏语义 —— 把日期替换成占位符会得到
+`"今天是 \x00，请帮我"`，把这种东西转发给模型，比缓存 miss 更糟。
 
-What it does instead:
+它做的是另外两件事：
 
-1. **Stable session ids.** A prefix-chain fingerprint keeps the session id
-   constant across turns and across model switches, so the upstream sees one
-   continuous conversation.
-2. **Diagnosis.** Every request is compared against the most similar previous
-   request, and the first diverging message is reported.
+1. **稳定的会话 id。** 用前缀链指纹，让会话 id 跨轮次、跨模型切换都保持不变，
+   上游才能把它看成同一段连续对话。
+2. **诊断。** 每次请求都和历史上最相似的那一轮比对，指出第一条分叉的消息。
 
-### Reading the log
+### 看懂日志
 
 ```
-[CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached grew -> prefix reused
+[CACHE] ok    sid=ses_872fed9467bc hit= 98.7% prompt=41373 cached=40832 msgs=4(2)  | cached 增长 -> 前缀正常复用
 [CACHE] MISS! sid=ses_91c60860bc02 hit=  0.0% prompt=1476  cached=0     msgs=2(2)
-               diverged@0 role=system 'Current time 20:15:33 ...' [sid changed] | cache went from N to 0 -> prefix broken
-[CACHE] !!!! first message diverged: the entire prefix is void, this is the worst case
+              分叉@0 role=system '当前时间 20:15:33 …' [sid已变] | 缓存从有到无 -> 前缀被破坏
+[CACHE] !!!! 首条即分叉: 整条前缀作废, 这是最坏情况
 ```
 
-| Tag | Meaning |
+| 标记 | 含义 |
 |---|---|
-| `init` | first turn or prompt ≤ 1k tokens — a miss is expected physics, not a bug |
-| `ok` | cache reused |
-| `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
+| `init` | 首轮或 prompt ≤ 1k token —— miss 是物理规律，不是 bug |
+| `ok` | 缓存正常复用 |
+| `MISS!` | 缓存掉了或被破坏 —— 这是真问题，并附上肇事的那条消息 |
 
 ---
 
 ---
 
-## Logs and reports
+## 日志与报告
 
-### Two log modes: prod and debug
+### 两种模式：prod 与 debug
 
-The default is **prod** — only the distilled conclusions: one `[CACHE]` line per
-turn, plus warnings and errors. A week of uptime is still one file of a few
-thousand lines, and `grep MISS!` tells you which turns went wrong.
+默认是 **prod** —— 只留精炼结论：每轮一行 `[CACHE]`，加上告警和错误。挂一周
+也只有一个文件、几千行，`grep MISS!` 就能复盘。
 
-Switch to **debug** when you need to know *which stage* is slow:
+排查「慢在哪一段」时切到 **debug**：
 
 ```bash
 python3 proxy.py --log-mode debug --log-file app.log
@@ -391,88 +354,81 @@ python3 proxy.py --log-mode debug --log-file app.log
 [TIME] e1b3247918 prep=0.7 acq=0.0 hdr=1.7 ttft=1.8 gen=812.4 total=815.0ms | in=6410 cached=5760 out=142 decode=174.8tok/s
 ```
 
-`[TIME]` splits a request into five stages, because "it took 8 seconds" cannot
-be acted on:
+`[TIME]` 把一次请求拆成五段，因为「总耗时 8 秒」无法定位：
 
-| Stage | Meaning | What a large value implies |
+| 段 | 含义 | 大了说明什么 |
 |---|---|---|
-| `prep` | read body, parse JSON, identify session, compare cache, serialize | serializing images/long text, or fingerprint comparison degrading |
-| `acq` | take a connection from the pool | `conn=new` plus a large number = a TLS handshake on every request |
-| `hdr` | handed to upstream → response headers arrive | upstream queuing or prefill — not your problem |
-| `ttft` | → first token with content | a wide gap after `hdr` means upstream is dribbling |
-| `gen` | `ttft` → end of stream | pure decode time, used to compute `decode` throughput |
+| `prep` | 读请求体、JSON 解析、会话识别、缓存比对、序列化 | 图片/长文本序列化开销，或指纹比对退化 |
+| `acq` | 从连接池取连接 | `conn=new` 且数值大 = 每次都在重新 TLS 握手 |
+| `hdr` | 交给上游 → 上游响应头到达 | 上游排队或 prefill 慢，不是你的问题 |
+| `ttft` | → 第一个有内容的 token | 与 `hdr` 差距大说明上游在慢慢吐字 |
+| `gen` | `ttft` → 流结束 | 纯解码时间，用来算 `decode` 吞吐 |
 
-A leading `~` on `decode` marks a **non-streaming** request: there is no real
-first-token instant to measure, so the total duration is used as an
-approximation and the number reads low (it includes upstream queuing). It does
-not mean decoding stalled.
+`decode` 前面的 `~` 表示**非流式**请求：那种情况下拿不到真实首字时刻，只能用
+总耗时近似，数值会偏低（含上游排队）。别把它当成解码卡死。
 
-### Rotation
+### 轮转
 
 ```bash
 python3 proxy.py --log-file app.log --log-max-mb 8 --log-backups 3
 ```
 
-At `8MB`, `app.log` becomes `app.log.1`, the old `.1` becomes `.2`, and the
-oldest beyond that is deleted — total footprint around `8MB × 4`. This is a
-long-lived process; without a ceiling the file grows until the disk is full, and
-a full disk also blocks SQLite, which takes the whole proxy down.
+达到 `8MB` 时 `app.log` → `app.log.1`，旧的 `.1` → `.2`，超出的最旧一份删除，
+总占用上限约 `8MB × 4`。这是常驻进程，不设上限会一直长到写满磁盘 —— 而写满
+磁盘的后果是 SQLite 也写不进去，等于整个代理失效。
 
-- `--log-max-mb 0` disables the ceiling (not recommended for long runs)
-- `--log-backups 0` keeps no archive and truncates the current file instead
+- `--log-max-mb 0` 表示不限（不建议长期这样跑）
+- `--log-backups 0` 表示不留备份，直接清空当前文件
 
-Rotation and writes happen under the same lock, so concurrent streaming requests
-never produce half-lines. The file is opened in append mode on startup — a
-restart does **not** truncate it, because the pre-restart context is the most
-valuable part.
+轮转与写入在同一把锁里完成，并发流式请求不会产生半行拼接。启动时以追加方式
+打开，**不会**截断已有日志 —— 重启前的现场是最值钱的部分。
 
-### Offline report
+### 离线报告
 
 ```bash
 python3 analyze_cache.py --hours 24
 ```
 
 ```
-window: last 24h    samples: 60 requests
-prompt total 1,012,297   cached 920,320   hit rate 90.9%
+窗口: 最近 24h    样本: 60 次请求
+prompt 总量 1,012,297   cached 总量 920,320   按 token 命中率 90.9%
 
-Go spend $0.012852
-without cache would be $0.066786  saved $0.053934 (81%)
+Go 实耗合计 $0.012852
+若无缓存需 $0.066786  已省 $0.053934 (81%)
 
-[REAL ISSUE] cache broken (previous turn had hits, this turn zero):
-  times  turns  hit   prompt  sid
-  1      3      26%   4,428   ses_91c60860bc02481e547a
-  look for: time/random id/username in the system prompt, or middleware
-            rewriting history between turns.
+【真问题】缓存被破坏 (上一轮有命中, 这一轮归零 -> 前缀被改):
+  次数  轮次  命中率   prompt总量  sid
+  1     3     26%      4,428       ses_91c60860bc02481e547a
+  排查方向: system prompt 里是否带了时间/随机 ID/用户昵称等易变文本;
+            历史是否被中间件改写或裁剪。
 ```
 
-`--csv out.csv` exports the details.
+`--csv out.csv` 可导出明细。
 
 ---
 
 ---
 
-## Troubleshooting
+## 故障排查
 
-Work down this table first; each row links to the detail below.
+先过这张表，每行都能跳到下面的细节。
 
-| Symptom | Likely cause | Fix |
+| 现象 | 多半是 | 怎么办 |
 |---|---|---|
-| startup exits with code 1, `端口 ... 无法绑定` | port taken by another instance or program | [see below](#the-port-is-already-taken) |
-| every request `401` | gate is on, password missing or wrong | send `Authorization: Bearer <password>` |
-| every request `503`, mentions no key | pool is empty | set `OPENCODE_API_KEY` in `.env` |
-| `503`, per-key reasons | every key is cooling, exhausted or invalid | read the reason; wait or add a key |
-| cache hit rate stuck at 0% | volatile text at the start of the prompt | [Prompt caching](#prompt-caching) |
-| dashboard loads intermittently | two instances on one port (fixed in this version) | stop one instance |
-| LAN client cannot connect | OS firewall prompt was declined | allow the port in the firewall |
-| models list empty | startup sync skipped or upstream unreachable | check `--no-sync`, `OPENCODE_UPSTREAM` |
+| 启动即退出（退出码 1），`端口 ... 无法绑定` | 端口被别的实例或别的程序占着 | [见下](#端口被占用时) |
+| 所有请求 `401` | 开了鉴权，口令没带或不对 | 带 `Authorization: Bearer <口令>` |
+| 所有请求 `503`，提示没有 key | 池子是空的 | 在 `.env` 里配 `OPENCODE_API_KEY` |
+| `503`，带每个 key 的原因 | 所有 key 都在冷却 / 耗尽 / 无效 | 按原因处理，等待或再加一个 key |
+| 缓存命中率一直是 0% | prompt 开头有易变文本 | [提示词缓存](#提示词缓存) |
+| 面板时好时坏 | 两个实例共用一个端口（本版本已修复为启动即报错） | 结束其中一个 |
+| 局域网连不上 | Windows 防火墙询问时点了拒绝 | 在防火墙里放行该端口 |
+| 模型列表为空 | 跳过了启动同步，或上游不通 | 检查 `--no-sync`、`OPENCODE_UPSTREAM` |
 
-### The port is already taken
+### 端口被占用时
 
-Startup probes the port with an exclusive socket first. If it is occupied the
-process **exits immediately (code 1)** and writes the holder's identity to both
-the console and the log file — not a bare `address already in use` for you to
-decode:
+启动时会先用独占 socket 探一次端口。被占就**立刻退出（退出码 1）**，并把
+占用者的身份打进控制台和日志文件 —— 不是丢一句 `address already in use`
+让人自己猜：
 
 ```
 [proxy] 启动失败: 端口 127.0.0.1:45104 无法绑定 (...)
@@ -488,239 +444,216 @@ decode:
 [proxy] 处理: 先结束上面那个实例再启动; 或换端口 --port 45105
 ```
 
-Deliberate choices here:
+几个刻意的设计：
 
-- **It tells its own apart from strangers.** If `/health` answers and looks like
-  this proxy, the report says so and shows the database and session count that
-  instance is using. The right move then is to stop the old instance —
-  switching ports would leave two instances writing two different databases, and
-  the dashboard would look like it lost half its history.
-- **It prints a command, not a bare PID.** Knowing `28820` still leaves you to
-  run `tasklist | findstr` to learn what it is. So process name, executable
-  path, start time and command line all come out at once, followed by a command
-  you can paste.
-- **Failures are logged too.** A service started at logon has no console; the
-  log file is the only place to confirm what happened. The failure block lands
-  on disk headed by `===== 启动失败 port=45104 =====`.
-- **Two instances may not share a port.** The proxy explicitly disables
-  `allow_reuse_address`. On Windows `SO_REUSEADDR` means the opposite of what it
-  means on Linux: it lets **two processes bind the same port**, with connections
-  handed out at random. That produced a dashboard that loaded intermittently and
-  was very hard to attribute. Now the conflict surfaces at startup.
+- **会区分「自己人」和「别人」。** 探测到端口上跑的是本程序时，它会先请求一次
+  `/health`，认出那是上一次启动后没退出的实例，并报出它用的数据库和会话数。
+  这种情况该做的是结束旧实例 —— 换端口会让两个实例各写一个库，面板里的数据
+  看起来像丢了一半。
+- **报的是可执行的命令，不是 PID 编号。** 拿到 `28820` 之后还要自己
+  `tasklist | findstr` 才知道是什么，那等于没说。所以进程名、exe 路径、启动
+  时间、命令行一次给全，最后附一条能直接粘的结束命令。
+- **失败也写日志。** 自启场景没有控制台，事后唯一能确认原因的地方就是日志
+  文件。所以这条失败信息以 `===== 启动失败 port=45104 =====` 开头落盘。
+- **不允许两个实例共享端口。** 代理显式关闭了 `allow_reuse_address`。
+  Windows 上 `SO_REUSEADDR` 的语义与 Linux 相反 —— 它允许**两个进程绑定同一
+  端口**，连接被随机分发。这曾经造成「面板有时能打开、有时连接中断」，极难
+  归因。现在冲突会在启动那一刻暴露。
 
 ---
 
 ---
 
-## Performance
+## 性能
 
-This is a single-threaded-ish `ThreadingHTTPServer` in pure Python, and that is
-deliberate — it is not the bottleneck. Measured on a real workload (48 requests,
-1.14M prompt tokens):
+这是一个纯 Python 的 `ThreadingHTTPServer`，看着朴素，但这是**刻意的** ——
+它根本不是瓶颈。真实负载实测（48 次请求，114 万 prompt token）：
 
-| Metric | Value |
+| 指标 | 值 |
 |---|---|
-| Proxy CPU time over 10.6 min | 1.91 s (~0.3%) |
-| Proxy overhead per request | **0.03 ms** |
-| Upstream TTFT (p50) | 1812 ms |
-| Memory | 48 MB |
+| 代理 10.6 分钟累计 CPU 时间 | 1.91 秒（约 0.3%） |
+| 代理单请求开销 | **0.03 毫秒** |
+| 上游首字延迟 (p50) | 1812 毫秒 |
+| 内存 | 48 MB |
 
-The proxy spends 99.97% of its life waiting on the network. Rewriting it in Go
-or Rust would change 1812 ms into 1811.97 ms.
+代理 99.97% 的生命都在等网络。换成 Go 或 Rust，1812 毫秒会变成 1811.97 毫秒。
 
-What *was* worth optimizing, and was:
+真正值得优化、并且已经优化过的：
 
-| Problem | Before | After |
+| 问题 | 优化前 | 优化后 |
 |---|---|---|
-| commit-per-request (fsync) | 5,318 op/s | 32,948 op/s |
-| dashboard polling impact on writes | **−81%** | **−0.1%** |
-| signature rebuild (100 msgs / 458 KB) | 19 ms | 0.23 ms |
-| TLS handshake | 370 ms/req | 0 (connection pool) |
+| 每请求 commit（fsync） | 5,318 op/s | 32,948 op/s |
+| 看板轮询对写入的影响 | **−81%** | **−0.1%** |
+| 重建指纹（100 条 / 458KB） | 19 毫秒 | 0.23 毫秒 |
+| TLS 握手 | 370 毫秒/次 | 0（连接池复用） |
 
-Run `python3 bench.py` for component benchmarks, `bench_live.py` for
-end-to-end. Both are self-contained.
-
----
-
----
-
-## Security
-
-- **Upstream keys never leave the server side.** They are read from the
-  environment (`.env`) and sent only to the upstream. Clients cannot supply one,
-  and nothing the client sends is ever forwarded as an upstream key.
-- **Keys are never stored.** Only `sha256(key)[:8]` reaches the database, for
-  per-caller grouping and for the key state table. Even a leaked `metrics.db`
-  exposes no credentials — the dashboard only ever sees a masked form
-  (`oc_sk_…a1b2`).
-- **`.env` is git-ignored.** So are `*.db` and `*.log`. Do not commit them.
-- **Binds to `127.0.0.1` by default.** Nothing on your network can reach it. If
-  you change `--host` to `0.0.0.0`, you are exposing an endpoint that spends
-  money — set `--access-key` (or `PROXY_ACCESS_KEYS`) first. The proxy warns at
-  startup when a key pool is configured, the bind address is not loopback, and
-  the gate is off.
-- **Access gating is off by default.** Intentional for a localhost tool, and it
-  means upgrading does not change behaviour. When the gate is on, the password
-  is compared locally with `hmac.compare_digest` and is never forwarded upstream.
-- **The gate is not a full auth system.** It is a shared-secret whitelist, not
-  per-user accounts: no expiry, no rate limiting, no lockout, and plaintext
-  comparison against a list you maintain by hand. For a public deployment, put a
-  real authenticating reverse proxy in front and keep this on loopback.
-- If a key ever leaks, revoke it at OpenCode. Treat any key in git history as
-  compromised even after deletion.
+`python3 bench.py` 跑组件级压测，`bench_live.py` 跑端到端。都可独立运行。
 
 ---
 
 ---
 
-## Limitations
+## 安全说明
 
-- **OpenCode Go only.** The upstream URL is OpenCode-specific. The proxy speaks
-  OpenAI format on both sides, so pointing `OPENCODE_UPSTREAM` at another
-  OpenAI-compatible service mostly works, but the model catalog and cost
-  accounting are tuned for OpenCode.
-- **Streaming is assumed.** Non-streaming works, but `usage` may be absent from
-  some upstream responses; the proxy injects `stream_options.include_usage` for
-  streaming requests so token counts are always available.
-- **No tool-call rewriting.** Messages are forwarded byte-for-byte. If a model
-  doesn't support a feature, the proxy won't fake it.
-- **Single process.** No clustering. It handles dozens of concurrent streams
-  comfortably; it is not built for hundreds of clients.
-- **Cost figures are estimates.** They come from upstream `usage` fields. Use
-  your OpenCode billing page as the source of truth.
+- **上游 key 只留在服务端。** 从环境变量（`.env`）读取，除了发给上游，不会发往
+  任何其它地方。客户端不能自带 key，客户端发来的任何东西都不会被当作上游 key
+  转发出去。
+- **key 从不落库。** 只有 `sha256(key)[:8]` 进数据库，用来按调用方分组、以及
+  标记 key 池里的状态。即使 `metrics.db` 泄露也不含凭据 —— 面板上看到的只是
+  掩码（`oc_sk_…a1b2`）。
+- **`.env` 已被 git 忽略**，`*.db`、`*.log` 同理，请不要提交。
+- **默认只绑 `127.0.0.1`**，同网段的机器访问不到。如果把 `--host` 改成
+  `0.0.0.0`，等于公开了一个花你钱的接口 —— 请先把 `--access-key`（或
+  `PROXY_ACCESS_KEYS`）设上。当「配了上游 key + 监听地址不是回环 + 未开启
+  鉴权」三者同时成立时，代理会在启动时明确告警。
+- **访问鉴权默认关闭。** 对本地工具来说这是刻意的，也保证了升级不改行为。
+  开启后口令只在本机用 `hmac.compare_digest` 比对，绝不会转发给上游。
+- **它不是一套完整的认证系统。** 只是一个共享口令白名单：没有账号体系、没有
+  过期、没有限流、没有锁定，比对的是你手工维护的一串明文。真要公网部署，请
+  在前面放一个真正做认证的反向代理，代理本身留在回环上。
+- 如果 key 泄露了，立刻去 OpenCode 吊销。**一旦进过 git 历史，即使后来删掉
+  也要当作已泄露处理。**
 
 ---
 
 ---
 
-## CLI and environment
+## 已知限制
+
+- **只面向 OpenCode Go。** 上游地址是 OpenCode 专用的。两端都走 OpenAI 格式，
+  所以把 `OPENCODE_UPSTREAM` 指向别的兼容服务大多也能用，但模型目录和费用
+  口径是按 OpenCode 调的。
+- **默认按流式设计。** 非流式也能用，但部分上游的非流式响应不带 `usage`；
+  对流式请求代理会自动注入 `stream_options.include_usage`，保证拿得到 token 数。
+- **不改写工具调用。** 消息逐字节转发。模型不支持的能力，代理不会伪造。
+- **单进程。** 没有集群模式。几十个并发流没问题，不是为几百个客户端设计的。
+- **费用是估算。** 来自上游 `usage` 字段。以 OpenCode 账单页为准。
+
+---
+
+---
+
+## 命令行与环境变量
 
 ```
-python proxy.py [options]
+python proxy.py [选项]
 
-  --port N              listen port                    (default 45104, env PORT)
-  --host ADDR           bind address                   (default 127.0.0.1,
-                                                         env HOST; 0.0.0.0 = LAN)
-  --db PATH             SQLite path                    (default ./metrics.db)
-  --log-file PATH       cache diagnosis log            (default: console only)
-  --session-mode MODE   prefix | first-user | off      (default prefix)
-  --max-sessions N      fingerprint ring size          (default 1024)
-  --no-strip            don't normalize volatile text in fingerprints
-  --no-sync             skip model catalog sync at startup
-  --api-keys KEY        server upstream key, repeatable; "[LABEL=]KEY"
-                        (overrides OPENCODE_API_KEYS)
-  --key-mode MODE       serial | balance               (default serial,
-                                                         env OPENCODE_KEY_MODE)
-  --access-key KEY      gate the proxy behind an access password (repeatable)
-  --public              force the access gate off, overriding PROXY_ACCESS_KEYS
-  --log-mode MODE       prod | debug                   (default prod)
-  --log-max-mb N        max size per log file, in MB   (default 8, 0 = no limit)
-  --log-backups N       rotated copies to keep         (default 3, 0 = truncate)
-  --debug               same as --log-mode debug
+  --port N              监听端口                  (默认 45104, 环境变量 PORT)
+  --host ADDR           绑定地址                  (默认 127.0.0.1, 环境变量
+                                                  HOST; 0.0.0.0 = 局域网可访问)
+  --db PATH             SQLite 路径               (默认 ./metrics.db)
+  --log-file PATH       缓存诊断日志              (默认只输出到控制台)
+  --session-mode MODE   prefix | first-user | off (默认 prefix)
+  --max-sessions N      指纹环大小                (默认 1024)
+  --no-strip            指纹中不归一化易变文本
+  --no-sync             启动时不拉模型目录
+  --api-keys KEY        服务端上游 key, 可重复; 支持 "[LABEL=]KEY"
+                        (覆盖 OPENCODE_API_KEYS)
+  --key-mode MODE       serial | balance        (默认 serial,
+                                                  环境变量 OPENCODE_KEY_MODE)
+  --access-key KEY      启用下游访问鉴权, 客户端需带该口令 (可重复)
+  --public              强制关闭访问鉴权, 覆盖 PROXY_ACCESS_KEYS
+  --log-mode MODE       prod | debug            (默认 prod)
+  --log-max-mb N        单个日志文件上限, 单位 MB (默认 8, 0 为不限)
+  --log-backups N       轮转保留份数              (默认 3, 0 为直接清空)
+  --debug               等同 --log-mode debug
 ```
 
-| Variable | Meaning |
+| 环境变量 | 含义 |
 |---|---|
-| `OPENCODE_API_KEY` | single upstream key |
-| `OPENCODE_API_KEYS` | multi-key list, `label=key` optional |
+| `OPENCODE_API_KEY` | 单个上游 key |
+| `OPENCODE_API_KEYS` | 多 key 列表，`label=key` 可省 |
 | `OPENCODE_KEY_MODE` | `serial` / `balance` |
-| `PROXY_ACCESS_KEYS` | access passwords, comma or newline separated |
-| `PORT`, `HOST` | listen port and bind address |
-| `METRICS_DB` | SQLite path |
-| `PROXY_LOG`, `PROXY_LOG_MODE` | log file and `prod` / `debug` |
-| `OPENCODE_UPSTREAM`, `OPENCODE_UPSTREAM_MODELS` | override upstream endpoints |
+| `PROXY_ACCESS_KEYS` | 访问口令，逗号或换行分隔 |
+| `PORT`、`HOST` | 监听端口与绑定地址 |
+| `METRICS_DB` | SQLite 路径 |
+| `PROXY_LOG`、`PROXY_LOG_MODE` | 日志文件与 `prod` / `debug` |
+| `OPENCODE_UPSTREAM`、`OPENCODE_UPSTREAM_MODELS` | 覆盖上游地址 |
 
-At least one upstream key is required for `/v1` to work — clients cannot supply
-one.
-
----
+至少配一个上游 key，否则 `/v1` 不可用 —— 客户端不能自带。
 
 ---
 
-## Development and testing
+---
 
-### Test without spending quota
+## 开发与测试
 
-Two mock upstreams are included:
+### 不花额度做测试
+
+附带两个 mock 上游：
 
 ```bash
-# plain mock, echoes a fixed reply
+# 普通 mock，固定回复
 python3 mock_upstream.py --port 8899
 
-# cache-aware mock: simulates prefix-block cache semantics
+# 缓存感知 mock：模拟前缀块缓存语义
 python3 mock_cache_upstream.py --port 8899
 
-# point the proxy at it
+# 把代理指向它
 OPENCODE_API_KEY=dummy \
 OPENCODE_UPSTREAM=http://127.0.0.1:8899/v1/chat/completions \
 OPENCODE_UPSTREAM_MODELS=http://127.0.0.1:8899/v1/models \
 python3 proxy.py --port 8792 --db ./test.db --no-sync --log-file test.log
 ```
 
-Use this to verify the diagnosis logic, or to develop without touching your real
-account.
+用来验证诊断逻辑，或者在不碰真实账户的情况下开发。
 
-### The CI checks, runnable locally
+### CI 脚本本地也能跑
 
-CI runs these on Linux and Windows. You can run any of them yourself — none need
-a key or network access:
+CI 在 Linux 和 Windows 上跑这些脚本。你也可以直接跑 —— 都不需要 key，也不
+联网：
 
-| Script | Asserts |
+| 脚本 | 断言什么 |
 |---|---|
-| `ci_stdlib_only.py` | no third-party import anywhere |
-| `ci_e2e_cache.py` | starts both mocks, asserts the second call reports cached tokens |
-| `ci_access_key.py` | gating matrix; the outgoing `Authorization` is the pool key, never a password |
-| `ci_key_pool.py` | serial order, session-sticky balancing, eviction, persistence, filtering |
-| `ci_logging.py` | log levels, rotation caps, line atomicity under concurrency |
-| `ci_port_busy.py` | a second start exits 1 and names the process holding the port |
-| `ci_cache_diag.py` | no false `MISS!` on a shared prefix; no inflated throughput from a near-zero `gen` |
-| `ci_speed_metric.py` | decode and end-to-end definitions never get mixed |
-| `ci_money_format.py` | fixed-point costs; a paid request never renders as `0` |
-| `ci_autostart.py` | generated systemd unit / launchd plist / `.vbs` is well-formed |
-| `ci_dotenv.py` | `.env` loading lives inside `proxy.py`, not only the shell scripts |
-| `ci_gbk_stdout.py` | unencodable output on a GBK console does not kill the process (Windows only) |
+| `ci_stdlib_only.py` | 全项目不引入任何第三方库 |
+| `ci_e2e_cache.py` | 自己拉起两个 mock，断言第二轮报告了 cached token |
+| `ci_access_key.py` | 鉴权矩阵；出网的 `Authorization` 是池里的 key，绝不是口令 |
+| `ci_key_pool.py` | 串行顺序、会话粘性均衡、淘汰判定、持久化、按 key 过滤 |
+| `ci_logging.py` | 日志级别、轮转上限、并发下不写半行 |
+| `ci_port_busy.py` | 第二次启动退出码为 1，并报出占用端口的进程 |
+| `ci_cache_diag.py` | 共享前缀不误报 `MISS!`；`gen` 近零时不把吞吐吹上天 |
+| `ci_speed_metric.py` | 解码与端到端两个口径不会被混用 |
+| `ci_money_format.py` | 定点格式化；付费请求不会显示成 `0` |
+| `ci_autostart.py` | 生成出来的 systemd unit / launchd plist / `.vbs` 格式正确 |
+| `ci_dotenv.py` | `.env` 的加载在 `proxy.py` 里，不只存在于 shell 脚本 |
+| `ci_gbk_stdout.py` | GBK 控制台下无法编码的输出不会让进程崩溃（仅 Windows） |
 
-`ci_e2e_cache.py` starts the mock and the proxy itself, waits for the health
-endpoint instead of sleeping a fixed amount, and tears both down on the way out.
-It exits non-zero if the second call doesn't report cached tokens.
+`ci_e2e_cache.py` 会自己启动 mock 和代理，轮询健康接口而不是固定 sleep，结束时
+无条件清理进程。第二轮没拿到 cached token 就以非零码退出。
 
-> Python 3.8 support is load-bearing, not aspirational. Annotations like
-> `dict[str, int]` raise `TypeError` at function-definition time on 3.8, so every
-> file that uses them carries `from __future__ import annotations`. CI fails on a
-> missing one rather than leaving it for a 3.8 user to discover. The 3.8 leg is
-> pinned to `ubuntu-22.04`, since newer Ubuntu runners no longer ship that
-> interpreter.
+> Python 3.8 支持不是写着好看的。`dict[str, int]` 这类注解在 3.8 上会在**定义
+> 函数时**就抛 `TypeError`，所以用到它们的文件都带了
+> `from __future__ import annotations`。CI 会在缺失时直接失败，而不是留给 3.8
+> 用户去踩。3.8 那条腿固定在 `ubuntu-22.04` —— 更新的 Ubuntu runner 已经不再
+> 提供这个版本。
 
 ---
 
 ---
 
-## Contributing
+## 参与贡献
 
-Issues and PRs welcome. If you're changing the cache logic, please include a
-benchmark or a log excerpt showing before/after — this codebase has a habit of
-"obvious optimizations" that turn out to be wrong.
+欢迎提 issue 和 PR。如果你要改缓存相关逻辑，请附上压测数据或日志片段说明改前
+改后 —— 这个代码库有个习惯：看起来「显然正确」的优化，实测往往是错的。
 
-### What CI does, and what it publishes
+### CI 做什么，发布什么产物
 
-**`ci.yml` — tests only, publishes nothing.** Runs on every push and PR across
-Linux (Ubuntu 22.04 + latest) and Windows, on Python 3.8 and 3.12:
+**`ci.yml` —— 只跑测试，不发布任何东西。** 每次 push 和 PR 触发，覆盖
+Linux（Ubuntu 22.04 与 latest）和 Windows，Python 3.8 / 3.12：
 
-| Step | Checks |
+| 步骤 | 检查什么 |
 |---|---|
-| Syntax | everything compiles |
-| PEP 585 annotations | deferred via `from __future__ import annotations`, or 3.8 breaks at import |
-| Test suite | the twelve scripts in [the table above](#the-ci-checks-runnable-locally) |
-| Shell scripts | `bash -n scripts/start.sh` parses |
+| 语法 | 所有脚本能编译 |
+| PEP 585 注解 | 必须被 `from __future__ import annotations` 覆盖，否则 3.8 上 import 就炸 |
+| 测试套件 | [上面那张表](#ci-脚本本地也能跑)里的十二个脚本 |
+| shell 脚本 | `bash -n scripts/start.sh` 能通过 |
 
-There is deliberately **no macOS runner**. Hosted macOS minutes are billed at
-10× and the queue frequently fails to allocate one, so the job sits pending and
-then gets cancelled — a red X that says nothing about the code. Nothing here is
-macOS-specific enough to justify that: the Python is portable, and the shell
-scripts are syntax-checked.
+**刻意没有配 macOS runner。** 托管 macOS 按 10 倍计费，而且队列经常分配不到
+机器 —— 任务一直 pending，最后被 cancelled，得到一个和代码毫无关系的红叉。
+这个项目没有 macOS 特有的东西：Python 本身是可移植的，shell 脚本有语法检查。
 
-**`release.yml` — publishes, on tags only.** Push `v1.2.3` and it re-runs the
-test suite, then attaches three archives to a GitHub Release:
+**`release.yml` —— 只在打 tag 时发布。** push 一个 `v1.2.3`，它会先重跑测试，
+然后把三个压缩包挂到 GitHub Release：
 
 ```
 opencode-go-proxy-v1.2.3-linux.tar.gz
@@ -729,14 +662,13 @@ opencode-go-proxy-v1.2.3-windows.zip
 SHA256SUMS.txt
 ```
 
-**These are source packages, not compiled binaries.** That is a deliberate
-choice. The project has zero dependencies, so a PyInstaller/Nuitka build would
-add a per-platform build matrix, a Windows code-signing requirement to avoid
-SmartScreen warnings, and a slower download — to produce something that behaves
-identically to `git clone`. The OS-specific archives exist only so you get the
-right line endings (`start.sh` needs LF) and start script.
+**这些是源码包，不是编译好的二进制。** 这是刻意选的。项目零依赖，用
+PyInstaller / Nuitka 打包会额外引入：每平台一套构建矩阵、Windows 上为避免
+SmartScreen 警告所需的代码签名、以及更慢的下载 —— 最后得到一个和 `git clone`
+行为完全一样的东西。分平台打包的唯一理由是行尾符（`start.sh` 必须是 LF）和
+启动脚本要对得上。
 
-If you would rather have a single-file executable, `pyinstaller --onefile
-proxy.py` works; it is just not what this repo ships.
+如果你确实想要单文件可执行程序，`pyinstaller --onefile proxy.py` 是能用的，
+只是本仓库不这么发。
 
 ---

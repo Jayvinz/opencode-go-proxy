@@ -1,117 +1,104 @@
-# The three protocols, side by side
+# 三协议对照与实测
 
-One page for the differences between `chat/completions`, `responses` and
-`messages`, plus which behaviours are **measured** and which are upstream
-limits. Every number below comes from the real upstream (not a mock), measured
-on 2026-12-12 against `opencode.ai/inference/go`.
+[English](protocols.en.md) · **简体中文**
+
+一个页面说清 `chat/completions`、`responses`、`messages` 三条路径的差异，以及哪些
+行为是**实测**出来的、哪些是上游的限制。所有数字都来自真实上游（非 mock），测量时间
+2026-12-12，上游 `opencode.ai/inference/go`。
 
 ---
 
-## 1. Endpoints and targets
+## 1. 端点与落点
 
-| Downstream | Upstream | Protocol name (in `requests.protocol`) |
+| 下游 | 上游 | 协议名（记在 `requests.protocol`） |
 |---|---|---|
 | `POST /v1/chat/completions` | `.../openai/v1/chat/completions` | `chat` |
 | `POST /v1/responses` | `.../openai/v1/responses` | `responses` |
 | `POST /v1/messages` | `.../anthropic/v1/messages` | `messages` |
-| `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | not recorded |
+| `POST /v1/messages/count_tokens` | `.../anthropic/v1/messages/count_tokens` | 不记账 |
 
-Forwarding is **same-protocol only**; nothing is translated. Targets derive from
-`OPENCODE_UPSTREAM` and can be overridden per protocol with
-`OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES`; the same host
-shares one connection pool.
+只做**同协议**转发，不互转。落点由 `OPENCODE_UPSTREAM` 推导，可分别用
+`OPENCODE_UPSTREAM_RESPONSES` / `OPENCODE_UPSTREAM_MESSAGES` 覆盖；同主机共用一个连接池。
 
-## 2. What happens to the request body
+## 2. 请求体改了什么
 
-Except for the two items below, the body is forwarded byte for byte (the
-`scripts/ci_*_protocol.py` tests assert whole-body equality):
+除下面两处，请求体逐字节透传（`scripts/ci_*_protocol.py` 断言整包相等）：
 
-- `session` / `session_id` is consumed as a session override and stripped (a
-  proxy extension)
-- `stream_options.include_usage` is injected **only** into chat; the other two
-  protocols reject it
+- `session` / `session_id` 字段会被当作会话覆盖消费掉并剥离（本代理的扩展）
+- `stream_options.include_usage` **只**往 chat 注入；另两条协议塞进去会被上游拒
 
-Responses come back untouched, including SSE `event:` names and framing.
+响应侧一律原样回传，包括 SSE 的 `event:` 名与分帧。
 
-## 3. Usage and cost fields
+## 3. 用量与费用字段
 
-| Internal field | chat | responses | messages (Anthropic) |
+| 内部字段 | chat | responses | messages (Anthropic) |
 |---|---|---|---|
 | `prompt_tokens` | `prompt_tokens` | `input_tokens` | `input + cache_read + cache_creation` |
 | `cached_tokens` | `prompt_tokens_details.cached_tokens` | `input_tokens_details.cached_tokens` | `cache_read_input_tokens` |
 | `output_tokens` | `completion_tokens` | `output_tokens` | `output_tokens` |
 | `reasoning_tokens` | `completion_tokens_details.reasoning_tokens` | `output_tokens_details.reasoning_tokens` | `output_tokens_details.thinking_tokens` |
-| Cost | `cost` / `opencode.{list_cost,allowance,billing_source}` | same | same |
+| 费用 | `cost` / `opencode.{list_cost,allowance,billing_source}` | 同左 | 同左 |
 
-**The Anthropic trap**: `input_tokens` is only the *uncached remainder*. One
-measured cached request reports `input=13 / cache_read=5411`; treating
-`input_tokens` as the prompt size yields a **41623%** hit rate, while the sum
-gives 5424 / 5411 = 99.8%.
+**Anthropic 的坑**：`input_tokens` 只是**没命中缓存的剩余部分**。实测一条命中缓存的
+请求 `input=13 / cache_read=5411`，直接把 `input_tokens` 当输入会算出 **41623%**
+命中率；求和后是 5424 / 5411 = 99.8%。
 
-Streaming usage also lives in different places: chat in a data frame carrying
-`usage`, responses in `response.completed` → `response.usage`, messages in
-`message_delta.usage` (`message_start.message.usage` has tokens but no cost
-block).
+流式用量位置也不同：chat 在带 `usage` 的数据帧，responses 在 `response.completed`
+的 `response.usage`，messages 在 `message_delta.usage`（`message_start.message.usage`
+只有 token，没有费用块）。
 
-## 4. Where the cache actually lives (the least intuitive part)
+## 4. 缓存归属（最反直觉的一条）
 
-Same body, only the `session` override changed:
+同一份 body、只换 `session` 覆盖：
 
-| Protocol | Second call, same sid | Different sid, identical content |
+| 协议 | 同 sid 第二次 | 换 sid，内容一字不差 |
 |---|---|---|
-| `chat/completions` (prompt=3235) | `cached=3200` | **`cached=0`** |
-| `responses` (input=3705) | `cached=3584` | **`cached=0`** |
-| `messages` (with `cache_control`) | `cache_read=2503` | **`cache_read=2503`** |
+| `chat/completions`（prompt=3235） | `cached=3200` | **`cached=0`** |
+| `responses`（input=3705） | `cached=3584` | **`cached=0`** |
+| `messages`（带 `cache_control`） | `cache_read=2503` | **`cache_read=2503`** |
 
-- **chat / responses cache per session**: change the sid and identical content misses.
-- **messages caches per `cache_control` breakpoint**: a new sid still hits.
+- **chat / responses 的上游缓存按 session 命名**：sid 一变，同样的内容也 miss。
+- **messages 按 `cache_control` 断点的内容走**：换 sid 不影响命中。
 
-Consequences:
+推论：
 
-- `x-opencode-session` is required for **admission and routing** (omit it and you
-  get `400 MissingSessionID`, "cannot be routed efficiently") — it is not the
-  cache key itself.
-- Only chat / responses ever lose a turn's cache to a session change; messages
-  never does.
-- A changed tool-call id does fork the session (the history diverges at item 2),
-  but the cost is just the new tail: after changing the id, the 2503 tokens
-  before the breakpoint still hit (`cache_read=2503`).
+- `x-opencode-session` 是**准入与路由**必需（缺了直接 `400 MissingSessionID`
+  「cannot be routed efficiently」），不是缓存键本身。
+- 只有 chat / responses 会出现"换会话 → 那一轮 miss"；messages 不会。
+- 工具调用 id 变化会换 sid（历史在第 2 条分叉），但**代价只是尾部新增内容**：
+  实测换 id 后断点之前的 2503 token 依然命中（`cache_read=2503`）。
 
-## 5. How a session id is derived
+## 5. 会话识别（sid 怎么来的）
 
-`input[]` (responses) and `content[]` (messages) are projected into chat-shaped
-messages, then run through one prefix fingerprint:
+三套协议的 `input[]` / `content[]` 都被投影成 chat 形状的消息列表，再走同一套前缀
+指纹：
 
-- `reasoning` (responses) and `thinking` / `redacted_thinking` (messages) are
-  **skipped** — they carry per-turn ciphertext and would make every turn look new
-- `tool_use` / `tool_result` map to `tool_calls` / tool messages, so a tool
-  round-trip stays visible in the fingerprint
-- image blocks are normalised to `image_url` (`data:` URL), otherwise two
-  different screenshots hash the same
-- dates and times inside the system prompt are normalised: "a few minutes apart"
-  and "a day apart" both keep the same session (measured)
+- `reasoning`（responses）与 `thinking` / `redacted_thinking`（messages）**跳过** ——
+  它们带每轮都变的密文，参与指纹会让会话每轮漂移
+- `tool_use` / `tool_result` 映射成 `tool_calls` / tool 消息，工具回环在指纹里可见
+- 图片块归一成 `image_url`（`data:` URL），否则两张不同截图指纹相同
+- 系统提示里的日期/时间被 `_normalize` 抹平：实测"只差几分钟""差一天"仍是同一会话
 
-Retries, stop-and-resend and regeneration all keep the prefix, so the sid stays;
-only a changed `tool_call id` inside the history forks it.
+重试、手动停止后重发、重新生成都**保留前缀**，因此 sid 不变；只有历史中某条
+`tool_call id` 变了才算新分叉。
 
-## 6. Upstream limits (not ours, but you will meet them)
+## 6. 上游的限制（与本代理无关，但会撞到）
 
-| Limit | Symptom |
+| 限制 | 表现 |
 |---|---|
-| No response storage | `store: true` and `previous_response_id` are rejected with 400; resend full history each turn |
-| Thinking cannot be disabled | `reasoning_effort: "none"` → 400 `Thinking cannot be disabled` |
-| Output floor | `max_output_tokens` < 16 → 400 `must be >= 16` |
-| Region | `beam-contributor`, `jev-1.14`, `muse-ember-1.1-free`, `muse-spark-1.2/1.3` → 403 `RegionError` |
-| Protocol | `gemini-decision-1`, `gpt-6-luna-decision` → 400 `ModelProtocolUnsupported` |
-| chat translation breaks tool results | Responses-implemented models (`subq-savant` family) fail the second chat turn with `input/N/output: must be string...`; use `/v1/responses` |
+| 不存响应 | `store: true` 与 `previous_response_id` 一律 400，必须每轮重发完整历史 |
+| 思考不能关 | messages / responses 传 `reasoning_effort: "none"` → 400 `Thinking cannot be disabled` |
+| 输出下限 | `max_output_tokens` < 16 → 400 `must be >= 16` |
+| 地区限制 | `beam-contributor`、`jev-1.14`、`muse-ember-1.1-free`、`muse-spark-1.2/1.3` → 403 `RegionError` |
+| 协议限制 | `gemini-decision-1`、`gpt-6-luna-decision` → 400 `ModelProtocolUnsupported` |
+| chat 翻译会坏工具结果 | Responses 实现的模型（`subq-savant` 系列）在 chat 二阶必 400 `input/N/output: must be string...`，必须走 `/v1/responses` |
 
-## 7. Reproducing this
+## 7. 怎么自己复现
 
 ```bash
-python scripts/ci_responses_protocol.py    # path / passthrough / usage / ttft / projection
-python scripts/ci_messages_protocol.py     # same, plus count_tokens and the cache sum
+python scripts/ci_responses_protocol.py    # 路径/透传/用量/首字/投影
+python scripts/ci_messages_protocol.py     # 同上 + count_tokens + 缓存求和
 ```
 
-The cache tables need the real upstream: send the same body twice through the
-proxy with a different `body.session` on the second call and compare
-`cached_tokens` / `cache_read_input_tokens` in the response.
+缓存归属那几张表需要真实上游，用 `.env` 里的 key 直接打代理即可：把同一份 body 发
+两次、第二次改 `body.session`，对比响应里的 `cached_tokens` / `cache_read_input_tokens`。
