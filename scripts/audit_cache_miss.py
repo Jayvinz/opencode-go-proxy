@@ -91,7 +91,7 @@ def parse_log(path: pathlib.Path, year: int):
             if not m:
                 continue
             day, hms, tag, sid, hit, prompt, cached, msgs, prev, rest = m.groups()
-            if tag not in ("ok", "init", "MISS!", "back"):
+            if tag not in ("ok", "init", "MISS!", "back", "compact"):
                 continue
             cause, at, changed = classify(rest)
             rows.append({
@@ -146,11 +146,22 @@ def report(rows, aborts, top: int, total_allw: float = 0.0):
     # 回退/截断: 历史变短导致 cached 必然变小, 但前缀是完整的。
     # 单独计数, 不混进 MISS —— 否则每次"回退重开"都会虚增 miss 账。
     rewinds = [x for x in rows if x["tag"] == "back"]
+    # 客户端原地压缩: 历史被一条摘要替换, 会话 id 不变, 于是同一命名空间里
+    # 的前缀被改写。压缩点之前 (通常是那一大块 system prompt) 仍然命中,
+    # 之后全部重算 —— 内容真的变了, 不是缓存被破坏, 也不该算 MISS。
+    compacts = [x for x in rows if x["tag"] == "compact"]
 
     print("=== 总量 ===")
-    print("轮次 %d   MISS %d (%.1f%%)   回退/截断 %d 次   499 中断 %d 次"
+    print("轮次 %d   MISS %d (%.1f%%)   回退/截断 %d 次   原地压缩 %d 次   "
+          "499 中断 %d 次"
           % (len(rows), len(misses),
-             100.0 * len(misses) / max(1, len(rows)), len(rewinds), len(aborts)))
+             100.0 * len(misses) / max(1, len(rows)), len(rewinds),
+             len(compacts), len(aborts)))
+    if compacts:
+        print("原地压缩重算 %.1fM token (命中 %.1fM), 合计额度 $%.4f"
+              % (sum(x["wasted"] for x in compacts) / 1e6,
+                 sum(x["cached"] for x in compacts) / 1e6,
+                 sum(x["allowance"] or 0 for x in compacts)))
     print("MISS 白读 %.1fM token, 平均 %.0fk/次"
           % (sum(x["wasted"] for x in misses) / 1e6,
              sum(x["wasted"] for x in misses) / max(1, len(misses)) / 1e3))

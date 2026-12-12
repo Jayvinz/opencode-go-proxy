@@ -171,13 +171,15 @@ def test_schema_columns():
         st = proxy.Store(path)
         st.flush(force=True)
         cols = {r[1] for r in st._reader().execute("PRAGMA table_info(requests)")}
-        for col in ("agent", "first_turn", "truncated"):
+        for col in ("agent", "first_turn", "truncated", "compressed"):
             ok("old database gains column %r" % col, col in cols)
         row = st._reader().execute(
-            "SELECT agent, first_turn, truncated FROM requests WHERE rid='x'").fetchone()
+            "SELECT agent, first_turn, truncated, compressed "
+            "FROM requests WHERE rid='x'").fetchone()
         ok("existing rows default to empty agent", row[0] == "")
         ok("existing rows default to first_turn=0", row[1] == 0)
         ok("existing rows default to truncated=0", row[2] == 0)
+        ok("existing rows default to compressed=0", row[3] == 0)
         # 老库里已经有 ses_old, 所以它不该被当成新会话。
         ok("migration also seeds the seen-sid set",
            st.touch_sid("ses_old") is False)
@@ -192,17 +194,22 @@ def test_begin_persists_tags():
     try:
         path = str(pathlib.Path(tmp) / "t.db")
         st = proxy.Store(path)
-        st.begin(rid="a", sid="ses_1", agent="team", first_turn=1, truncated=0)
-        st.begin(rid="b", sid="ses_1", agent="compacting", first_turn=0, truncated=1)
+        st.begin(rid="a", sid="ses_1", agent="team", first_turn=1, truncated=0,
+                 compressed=0)
+        st.begin(rid="b", sid="ses_1", agent="compacting", first_turn=0, truncated=1,
+                 compressed=1)
         st.flush(force=True)
         rows = st._reader().execute(
-            "SELECT rid, agent, first_turn, truncated FROM requests ORDER BY id").fetchall()
+            "SELECT rid, agent, first_turn, truncated, compressed "
+            "FROM requests ORDER BY id").fetchall()
         ok("agent stored", rows[0][1] == "team" and rows[1][1] == "compacting",
            "%r" % (rows,))
         ok("first_turn stored as 0/1",
            (rows[0][2], rows[1][2]) == (1, 0), "%r" % (rows,))
         ok("truncated stored as 0/1",
            (rows[0][3], rows[1][3]) == (0, 1), "%r" % (rows,))
+        ok("compressed stored as 0/1",
+           (rows[0][4], rows[1][4]) == (0, 1), "%r" % (rows,))
         st.close()
     finally:
         import shutil
@@ -221,8 +228,11 @@ def test_wiring():
     seg = src[i:i + 1200]
     ok("truncation comes from the cache diagnostic",
        'diag.get("truncated")' in seg)
-    ok("agent and truncation reach begin()",
-       "agent=agent_type" in seg and "truncated=truncated" in seg)
+    ok("agent, truncation and compaction reach begin()",
+       "agent=agent_type" in seg and "truncated=truncated" in seg
+       and "compressed=compressed" in seg)
+    ok("compaction flag comes from the diagnostic",
+       'diag.get("compressed")' in seg)
     # "首轮"由 begin() 在它自己的锁内判定。请求路径再单独调 touch_sid 就是
     # 白白多一次加锁 —— 而且"必须先调"这种约定一改就容易忘, 忘了就永远
     # 报首轮, 而首轮标签的全部意义就是"cached=0 属正常"。
@@ -310,6 +320,8 @@ def test_dashboard():
        all(k in js for k in ("'sub'", "'team'", "'cmp'")))
     ok("first-turn badge rendered", 'class="pill ft"' in js)
     ok("rollback badge rendered", 'class="pill bk"' in js)
+    ok("in-place compaction badge rendered", 'class="pill cp"' in js)
+    ok("compaction badge explains the cut point", "压缩点" in js)
     ok("a missing agent shows a dash, not an empty pill",
        '<span class="dim">—</span>' in js)
     ok("long unknown agent values are clipped in the cell",
@@ -322,13 +334,14 @@ def test_dashboard():
     ok("clipboard text carries the source line", "`来源  ${ag" in js)
     ok("clipboard text explains first turn", "会话首轮" in js)
     ok("clipboard text explains rollback", "历史回退" in js)
+    ok("clipboard text explains in-place compaction", "原地压缩" in js)
 
 
 def test_csv():
     src = (ROOT / "proxy.py").read_text(encoding="utf-8")
     i = src.find('w.writerow(["时间", "模型", "流式", "协议"')
-    ok("CSV header includes the tags", i >= 0 and '"Agent", "首轮", "回退"' in
-       src[i:i + 200])
+    ok("CSV header includes the tags",
+       i >= 0 and '"Agent", "首轮", "回退", "压缩"' in src[i:i + 220])
     j = src.find('r["agent"] or ""')
     ok("CSV rows carry the values", j > 0)
 

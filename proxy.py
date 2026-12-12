@@ -1351,6 +1351,39 @@ _COMPACT_HEADERS = ("X-Compaction", "X-Context-Compacted")
 # 带重音的字母都判 True, 那类值会原样进面板列和 CSV。
 _AGENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
 
+# 客户端原地压缩的指纹。WorkBuddy 在长会话里做 in-place 压缩时, 会在
+# system prompt 之后插一条 <system-reminder data-role="compact-summary">,
+# 把前面几十万 token 的历史换成一段摘要 —— 但 X-Conversation-ID 不变。
+# 于是同一个缓存命名空间里的前缀被原地改写, 上游只剩压缩点之前的部分
+# (通常是那一大块 system prompt) 还能命中。实测两次都是 cached=33536。
+_COMPACT_MARKERS = ("compact-summary", 'data-role="compact', "compact_summary")
+
+
+def _is_compact_msg(m) -> bool:
+    """这条消息是不是客户端插入的压缩摘要。
+
+    只扫开头一段: 标记就在 system-reminder 的起始标签里, 没必要为一条
+    23 万 token 的请求去遍历全部文本。
+    """
+    if not isinstance(m, dict):
+        return False
+    c = m.get("content")
+    if isinstance(c, str):
+        head = c[:2000]
+    elif isinstance(c, list):
+        bits, total = [], 0
+        for part in c:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                piece = part["text"][:400]
+                bits.append(piece)
+                total += len(piece)
+            if total > 2000:
+                break
+        head = "".join(bits)
+    else:
+        return False
+    return any(k in head for k in _COMPACT_MARKERS)
+
 
 def _lineage_hint(headers) -> str:
     """把入站会话血缘头压成一行短摘要; 一个都没有就返回空串 (不占日志)。
@@ -1834,6 +1867,7 @@ class CacheDiag:
                  "same_conversation": same_conv,
                  "base_sid": base_sid,
                  "sid_changed": bool(base_sid and base_sid != sid),
+                 "compressed": False,
                  "truncated": False,
                  "diverge_at": None, "diverge_reason": "", "diverge_text": "",
                  "model_switched": bool(prev_meta.get("model")
@@ -1849,6 +1883,7 @@ class CacheDiag:
                     if msgs and isinstance(msgs[0], dict):
                         d["diverge_text"] = (f"role={msgs[0].get('role')} "
                                              f"{self._preview(msgs[0])!r}")
+                        d["compressed"] = _is_compact_msg(msgs[0])
                     d["diverge_reason"] = "首条即分叉 (最坏: 整条前缀作废)"
                 elif k < min(len(prev_sig), len(sig)):
                     d["diverge_at"] = k
@@ -1860,6 +1895,9 @@ class CacheDiag:
                         d["diverge_reason"] = "该条消息内容与上轮不同"
                         if k == 0:
                             d["diverge_reason"] = "首条即分叉 (最坏: 整条前缀作废)"
+                        # 分叉点是压缩摘要 -> 客户端原地压缩, 不是缓存被破坏。
+                        # 判据看完整消息而不是 _preview 的 40 字符截断。
+                        d["compressed"] = _is_compact_msg(cur)
                 else:
                     d["kept"] = k
                     if len(sig) > len(prev_sig):
@@ -1921,6 +1959,17 @@ class CacheDiag:
             # 回退被报成"前缀失效", 实际命中 57.8% (省下的正是系统提示)。
             d["verdict"] = (f"会话回退 (历史 {d.get('prev_msgs')}->{d['msgs']} 条): "
                             f"前缀完整, cached 变小属正常")
+        elif d.get("compressed"):
+            # 客户端原地压缩: 历史被一条摘要替换, 但 X-Conversation-ID 没变,
+            # 于是同一个缓存命名空间里的前缀被改写。压缩点之前的部分
+            # (通常是那一大块 system prompt) 一般仍然命中, 之后全部要重算。
+            # 这是客户端行为, 不是缓存被破坏 —— 单列一类, 免得混进 bug 账。
+            if c > 0:
+                d["verdict"] = (f"客户端原地压缩 (历史被摘要替换): "
+                                f"命中 {c} token 是压缩点之前的部分, 其余重算")
+            else:
+                d["verdict"] = ("客户端原地压缩 (历史被摘要替换): "
+                                "压缩点之前也未能命中, 整段重算")
         elif p <= 1024 and c == 0:
             d["verdict"] = "prompt 过短, 未达缓存块粒度 (预期 miss)"
         elif c == 0 and prev_c is None:
@@ -2389,7 +2438,10 @@ CREATE TABLE IF NOT EXISTS requests (
   first_turn     INTEGER DEFAULT 0,
   -- 本轮历史比同会话上一轮短 (回退/截断)。这种 cached 变小是正常的,
   -- 前缀并没有被破坏, 不该算 miss。
-  truncated      INTEGER DEFAULT 0
+  truncated      INTEGER DEFAULT 0,
+  -- 客户端原地压缩: 历史被一条 compact-summary 摘要替换, 但会话 id 没变,
+  -- 于是同一命名空间里的前缀被改写。压缩点之前的部分仍然命中。
+  compressed     INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_req_ts    ON requests(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_req_model ON requests(model);
@@ -2582,7 +2634,8 @@ class Store:
                          # 下面三列是面板上的分类标签, 见 SCHEMA 里的注释。
                          ("agent", "TEXT DEFAULT ''"),
                          ("first_turn", "INTEGER DEFAULT 0"),
-                         ("truncated", "INTEGER DEFAULT 0")):
+                         ("truncated", "INTEGER DEFAULT 0"),
+                         ("compressed", "INTEGER DEFAULT 0")):
             if col not in have:
                 self._conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {ddl}")
         self._conn.execute(
@@ -2630,7 +2683,8 @@ class Store:
     def begin(self, **kw) -> int:
         cols = ["rid", "ts", "model", "stream", "protocol", "sid", "match_len",
                 "image_count", "audio_count", "video_count", "modalities",
-                "caller", "key_id", "agent", "first_turn", "truncated"]
+                "caller", "key_id", "agent", "first_turn", "truncated",
+                "compressed"]
         vals = [kw.get("rid", uuid.uuid4().hex[:10]), kw.get("ts", time.time()),
                 kw.get("model", ""), 1 if kw.get("stream") else 0,
                 kw.get("protocol", PROTO_CHAT),
@@ -2639,7 +2693,8 @@ class Store:
                 kw.get("video_count", 0), kw.get("modalities", "text"),
                 kw.get("caller", "default"), kw.get("key_id", ""),
                 kw.get("agent", ""), 1 if kw.get("first_turn") else 0,
-                1 if kw.get("truncated") else 0]
+                1 if kw.get("truncated") else 0,
+                1 if kw.get("compressed") else 0]
         sql = f"INSERT INTO requests ({','.join(cols)}) VALUES ({','.join('?'*len(cols))})"
         with self._lock:
             # "首轮"在这里判定, 和写入放在同一个临界区: 少一次加锁, 也免掉
@@ -3192,7 +3247,7 @@ class Store:
         rs = self._reader().execute(sql, params).fetchall()
         buf = io.StringIO()
         w = csv.writer(buf)
-        w.writerow(["时间", "模型", "流式", "协议", "Agent", "首轮", "回退",
+        w.writerow(["时间", "模型", "流式", "协议", "Agent", "首轮", "回退", "压缩",
                     "状态", "Key", "首字ms", "持续ms",
                     "生成ms", "速度t/s", "输入", "缓存命中", "命中率", "输出",
                     "推理", "实扣USD", "牌价USD", "额度USD", "计费来源",
@@ -3206,6 +3261,7 @@ class Store:
                 r["agent"] or "",
                 "是" if r["first_turn"] else "",
                 "是" if r["truncated"] else "",
+                "是" if r["compressed"] else "",
                 r["status"] or "",
                 r["key_id"] or "",
                 None if r["ttft_ms"] is None else round(r["ttft_ms"], 1),
@@ -3440,9 +3496,10 @@ tbody tr:hover td{background:#151b26}
 .pill.sub{color:var(--accent);border-color:#2b4a73;background:#16243a}
 .pill.team{color:var(--violet);border-color:#4c3070;background:#241a33}
 .pill.cmp{color:var(--warn);border-color:#5e4720;background:#241d10}
-/* 首轮 / 回退: 两个都不算故障, 但会让命中率看起来很难看, 所以单独标出来 */
+/* 首轮 / 回退 / 压缩: 三个都不算故障, 但都会让命中率看起来很难看 */
 .pill.ft{color:var(--faint);border-color:#333940;background:transparent}
 .pill.bk{color:#7fc4d8;border-color:#26485a;background:#101f26}
+.pill.cp{color:#d9a3f5;border-color:#4a2f63;background:#211530}
 .klabel{color:var(--fg);font-weight:600}
 .kmask{color:var(--faint);font-size:11px}
 .small{font-size:11px}
@@ -3772,6 +3829,9 @@ function rowText(x){
   const mark = [];
   if(x.first_turn) mark.push('会话首轮 (cached=0 属正常)');
   if(x.truncated) mark.push('历史回退 (cached 变小属正常)');
+  // 原地压缩是这一轮命中率骤降最常见的原因, 而且完全看不出来 —— 内容真被
+  // 摘要替换了, 但会话 id 没变, 所以面板上只有"命中率掉到 15%"。
+  if(x.compressed) mark.push('客户端原地压缩 (历史被摘要替换, 命中只到压缩点之前)');
   if(ag || mark.length) out.push(`来源  ${ag || '未标注'}${mark.length ? ' · ' + mark.join(' · ') : ''}`);
   if(x.sid) out.push(`会话  ${x.sid}   前缀匹配 ${n(x.match_len)} 条`);
   // 上游直接 429/断流时三样 token 都是 0, 这时候还印"命中率 0.0%"只会让
@@ -4119,7 +4179,8 @@ async function tick(){
       const agLabel = ag.length>12 ? ag.slice(0,12)+'…' : ag;
       const tags = (ag?`<span class="pill ${agCls}" title="X-Agent-Type: ${esc(x.agent)}">${esc(agLabel)}</span>`:'<span class="dim">—</span>')
         + (x.first_turn?'<span class="pill ft" title="该会话的第一条请求, cached=0 是必然, 不算 miss">首</span>':'')
-        + (x.truncated?'<span class="pill bk" title="历史比同会话上一轮短 (回退/截断), 前缀仍然完整">回退</span>':'');
+        + (x.truncated?'<span class="pill bk" title="历史比同会话上一轮短 (回退/截断), 前缀仍然完整">回退</span>':'')
+        + (x.compressed?'<span class="pill cp" title="客户端原地压缩: 历史被摘要替换, 同会话前缀被改写。命中部分只到压缩点之前">压缩</span>':'');
       return `<tr class="${i===0&&isNew?'flash':''}">
         <td class="l dim">${esc(x.time)}</td>
         <td class="l">${esc(x.model)}</td>
@@ -4275,6 +4336,10 @@ class Handler(BaseHTTPRequestHandler):
         if d.get("truncated"):
             # 回退/截断既不是故障, 也不是"首轮", 单独一个 tag 便于统计。
             severity = "back"
+        elif d.get("compressed"):
+            # 客户端原地压缩: 内容真的变了, 谁也救不了 —— 但也不是 bug。
+            # 单独一类, 否则每次压缩都制造一条 MISS! 把真故障淹掉。
+            severity = "compress"
         elif "破坏" in v or "下降" in v or "前缀被改写" in v:
             severity = "alert"
         elif d["first_turn"] or d["prompt"] <= 1024:
@@ -4283,8 +4348,8 @@ class Handler(BaseHTTPRequestHandler):
             severity = "warn"          # 持续 miss, 值得看但不一定是 bug
         else:
             severity = "ok"
-        tag = {"alert": "MISS!", "back": "back", "info": "init", "warn": "MISS!",
-               "ok": "ok"}[severity]
+        tag = {"alert": "MISS!", "back": "back", "compress": "compact",
+               "info": "init", "warn": "MISS!", "ok": "ok"}[severity]
         line = (f"[CACHE] {tag:<5} sid={d['sid'][:16]} "
                 f"hit={hit*100:5.1f}% prompt={d['prompt']:<6} "
                 f"cached={d['cached']:<6} msgs={d['msgs']}"
@@ -4300,9 +4365,19 @@ class Handler(BaseHTTPRequestHandler):
         # 只有确认是缓存被破坏时才额外打醒目告警。
         if severity == "alert":
             prev_c = d.get("prev_cached")
-            self._emit(f"[CACHE] !!!! sid={d['sid'][:16]} 前缀失效 -> 本轮全额计费 "
-                       f"(prompt={d['prompt']} cached={d['cached']} "
-                       f"上轮={prev_c})")
+            # "全额计费" 只在 cached 真的是 0 时成立。实测 12-12 22:11 一条
+            # 原地压缩后的请求被打了"全额计费", 而它实际命中 33,536 token
+            # (压缩点之前的系统提示), 只付了 85% —— 数字这么具体的假话,
+            # 比不报还误导人。
+            if d["cached"] > 0:
+                lost = max(0, d["prompt"] - d["cached"])
+                self._emit(f"[CACHE] !!!! sid={d['sid'][:16]} 前缀部分失效 -> "
+                           f"重算 {lost} token (命中 {d['cached']}, "
+                           f"prompt={d['prompt']} 上轮={prev_c})")
+            else:
+                self._emit(f"[CACHE] !!!! sid={d['sid'][:16]} 前缀失效 -> 本轮全额计费 "
+                           f"(prompt={d['prompt']} cached={d['cached']} "
+                           f"上轮={prev_c})")
             if d.get("diverge_text"):
                 self._emit(f"[CACHE] !!!! 分叉位置: 第 {d['diverge_at']} 条消息 "
                            f"{d['diverge_text']}")
@@ -4899,13 +4974,14 @@ class Handler(BaseHTTPRequestHandler):
         # first 由 begin() 在它自己的锁内判定 (见 Store.begin 的注释)。
         agent_type = _agent_type(getattr(self, "headers", None))
         truncated = bool(diag and diag.get("truncated"))
+        compressed = bool(diag and diag.get("compressed"))
         rowid = self.store.begin(rid=rid, model=model, stream=stream,
                                  protocol=proto, sid=sid,
                                  match_len=mlen, image_count=mod["count"],
                                  audio_count=mod["audio"], video_count=mod["video"],
                                  modalities=mod["modalities"], caller=caller,
                                  key_id=key_id, agent=agent_type,
-                                 truncated=truncated)
+                                 truncated=truncated, compressed=compressed)
         t0 = time.perf_counter()
         # 我们自己的准备耗时。正常应在个位数毫秒; 如果它涨到几十毫秒,
         # 瓶颈在序列化或 SQLite, 不在上游。

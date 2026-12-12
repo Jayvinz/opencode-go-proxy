@@ -198,7 +198,7 @@ clipboard API and falls back to the legacy one when the dashboard is served
 over plain `http://` on a LAN address, so no HTTPS and no extra permission is
 required.
 
-### The Agent column: three tags that split a misleading bill
+### The Agent column: splitting a misleading bill
 
 The `Agent` column comes from the client's `X-Agent-Type` and tells you **who
 sent this turn**. The four shapes differ by an order of magnitude, and averaged
@@ -211,7 +211,7 @@ together they only produce "the hit rate is unstable":
 | `team` | teammate, first turn replays the shared transcript | 340k+ cold, about $0.03 |
 | `compacting` | compaction, reads the full history to summarise it | 388k, about $0.04 |
 
-Two more badges sit in the same column, and both mean **"looks like a miss,
+Three more badges sit in the same column, and all mean **"looks like a miss,
 isn't one"**:
 
 - **`首` (first)** — this is the conversation's first request. Upstream cache is
@@ -220,12 +220,21 @@ isn't one"**:
 - **`回退` (rollback)** — this turn's history is *shorter* than the previous turn
   of the same conversation. The absolute `cached` count necessarily drops, but
   the prefix is intact, so the turn still hits and must not be counted as a miss.
+- **`压缩` (in-place compaction)** — the client rewrote its own context in the
+  same conversation: tens of thousands of tokens replaced by one
+  `<system-reminder data-role="compact-summary">` block inserted after the system
+  prompt, with the session id unchanged. The prefix inside one cache namespace is
+  therefore edited, and upstream can only serve the part before the cut (usually
+  that big system prompt). Measured twice: 33,536 cached of ~223k prompt, i.e.
+  15% — the cache is not broken, and no key can fix it.
 
-Both flags are decided on the server, not in the browser: `首` comes from
+All three flags are decided on the server, not in the browser: `首` comes from
 whether the metrics database already has a row for that sid (so a restart does
-not relabel live conversations as new), and `回退` comes from the cache
-diagnostic's prefix comparison. The CSV export carries `Agent` / first / rollback
-columns, and the copied text carries a single `来源` (source) line.
+not relabel live conversations as new), while `回退` and `压缩` come from the
+cache diagnostic's prefix comparison (compaction is recognised by the
+`compact-summary` marker on the diverging message). The CSV export carries
+`Agent` / first / rollback / compacted columns, and the copied text carries a
+single `来源` (source) line.
 
 ---
 
@@ -407,6 +416,7 @@ What it does instead:
 | `init` | first turn or prompt ≤ 1k tokens — a miss is expected physics, not a bug |
 | `ok` | cache reused |
 | `back` | conversation rewound / history truncated: this turn is a **complete prefix** of the previous one, just shorter. The absolute cached count necessarily drops, but the prefix is intact, so it is not a miss — `audit_cache_miss.py` counts it separately |
+| `compact` | client-side in-place compaction: the diverging message is a `compact-summary` block, so the history was replaced while the session id stayed the same. Bytes before the cut still hit (33.5k in both measured cases), the rest is recomputed. The content genuinely changed, so no key can help and it is not a bug — `audit_cache_miss.py` counts it separately |
 | `MISS!` | cache dropped or was broken — this is a real problem, with the culprit message |
 
 ---

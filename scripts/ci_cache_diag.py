@@ -255,7 +255,72 @@ def test_rewind_plus_rewrite_still_counts():
 
 
 # ---------------------------------------------------------------------------
-# 7. speed_tps must be NULL when the generation phase was too short to time.
+# 7. In-place compaction must be its own class, not a cache failure.
+#    Real case (12-12 22:11, conv=8aa2dd13): previous turn 226,855 prompt with
+#    99.9% cached; this turn the client replaced 427 messages with a
+#    <system-reminder data-role="compact-summary"> right after the system
+#    prompt, keeping the same X-Conversation-ID. Upstream could still serve
+#    the block before the cut (cached=33,536 of 223,570 = 15%) but the old code
+#    printed "前缀失效 -> 本轮全额计费" -- a very specific lie, since 33.5k was
+#    in fact cached.
+# ---------------------------------------------------------------------------
+COMPACT = ('<system-reminder data-role="compact-summary">\n'
+           'Earlier conversation summary: the user asked about cache misses.')
+
+
+def test_inplace_compaction_is_its_own_class():
+    print("in-place compaction is classified, not alarmed")
+    diag = CacheDiag()
+    sid = "ses_compact"
+    long_hist = _hist(60, "cp")
+    d0 = diag.compare(sid, diag.raw_sig(long_hist), long_hist, "m")
+    finish(diag, d0, 226560, 226560)
+
+    # 客户端把 59 条历史换成一条摘要, 插在 system prompt 之后; conv 不变
+    compressed = [long_hist[0], msg("user", COMPACT), msg("assistant", "ok")]
+    d = diag.compare(sid, diag.raw_sig(compressed), compressed, "m")
+    check(d.get("compressed") is True,
+          "the compact-summary fork is recognised")
+    check(d["first_turn"] is False, "compaction is not a first turn")
+    check(d["truncated"] is False, "compaction is not a rewind either")
+    r = finish(diag, d, 223570, 33536)
+    check("原地压缩" in r["verdict"],
+          "verdict names it 原地压缩 (got %r)" % r["verdict"])
+    check(not is_alarm(r["verdict"]),
+          "compaction must not raise the alarm (got %r)" % r["verdict"])
+    check(str(r["cached"]) in r["verdict"] or "压缩点" in r["verdict"],
+          "verdict should say how much was still served (got %r)" % r["verdict"])
+
+
+def test_compaction_marker_detection():
+    print("only real compact summaries are classified")
+    import proxy
+    check(proxy._is_compact_msg(msg("user", COMPACT)),
+          "data-role=compact-summary is detected")
+    check(proxy._is_compact_msg({"role": "user", "content": [
+        {"type": "text", "text": COMPACT}]}),
+        "list-shaped content is scanned too")
+    check(not proxy._is_compact_msg(msg("user", "please compact this file")),
+          "an ordinary mention of the word must not match")
+    check(not proxy._is_compact_msg({"role": "user"}),
+          "a message without content is handled")
+    check(not proxy._is_compact_msg(None), "None is handled")
+
+
+def test_partial_loss_is_not_called_full_price():
+    """cached > 0 时不许说"全额计费" —— 那是一条数字很具体的假话。"""
+    print("partial cache loss is described accurately")
+    import inspect
+    import proxy
+    src = inspect.getsource(proxy.Handler._log_diag)
+    check('if d["cached"] > 0:' in src,
+          "the alarm branches on whether anything was cached")
+    check("前缀部分失效" in src, "there is a partial-loss wording")
+    check("重算" in src, "and it says how much has to be recomputed")
+
+
+# ---------------------------------------------------------------------------
+# 8. speed_tps must be NULL when the generation phase was too short to time.
 #    A 0.4ms "generation" (whole response in one TCP packet) produced
 #    141000 t/s and dragged the dashboard average from 122 to 484.
 # ---------------------------------------------------------------------------
@@ -348,6 +413,9 @@ def main():
                test_normal_append_ok,
                test_rewind_is_not_a_failure,
                test_rewind_plus_rewrite_still_counts,
+               test_inplace_compaction_is_its_own_class,
+               test_compaction_marker_detection,
+               test_partial_loss_is_not_called_full_price,
                test_short_gen_no_speed,
                test_dashboard_hides_impossible_tps):
         fn()
