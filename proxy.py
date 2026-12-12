@@ -1347,6 +1347,10 @@ _LINEAGE_HEADERS = (
 # 压缩是缓存 miss 的头号嫌疑: 客户端一旦压缩, 前缀被重写, 整段重读。
 _COMPACT_HEADERS = ("X-Compaction", "X-Context-Compacted")
 
+# X-Agent-Type 允许的字符。刻意不用 str.isalnum(): 它对中文、全角字母和
+# 带重音的字母都判 True, 那类值会原样进面板列和 CSV。
+_AGENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789._-")
+
 
 def _lineage_hint(headers) -> str:
     """把入站会话血缘头压成一行短摘要; 一个都没有就返回空串 (不占日志)。
@@ -1384,8 +1388,8 @@ def _agent_type(headers) -> str:
     共享 transcript (340k+) 灌进来, compacting 则要读全文再摘要 (388k)。
     所以这一列是"这笔钱花在哪种形态上"的唯一线索。
 
-    归一化: 小写、只留 [a-z0-9._-]、截 24 字符。不做白名单 —— 客户端以后
-    加新类型时, 面板原样显示比归成 "other" 有用。
+    归一化: 小写、只留 ASCII 的 [a-z0-9._-]、截 24 字符。不做白名单 ——
+    客户端以后加新类型时, 面板原样显示比归成 "other" 有用。
     """
     if headers is None:
         return ""
@@ -1395,9 +1399,9 @@ def _agent_type(headers) -> str:
         return ""
     if not isinstance(v, str):
         return ""
-    v = v.strip().lower()
-    # 只留安全字符: 这个值会进 HTML, 也会进 CSV。
-    v = "".join(ch for ch in v[:24] if ch.isalnum() or ch in "._-")
+    # 注意不能写 ch.isalnum(): 它对中文、全角字母、带重音字母都返回 True,
+    # 于是"归一化"会漏掉一整类字符, 面板列宽和注释里的承诺都对不上。
+    v = "".join(ch for ch in v.strip().lower()[:24] if ch in _AGENT_CHARS)
     return v
 
 
@@ -2463,11 +2467,10 @@ class Store:
             self._migrate()
             self._conn.commit()
             # 见过的会话 id, 用来判定"这轮是不是该会话的首条请求"。
-            # 放内存而不是每个请求查一次库: 会话总数很小 (实测每天几十个,
-            # 一年也就 ~1MB), 而请求是每秒级别的。启动时一次性载入, 所以
-            # 重启后判定的仍是**真实**首轮, 不会因为内存清空把老会话误判。
-            self._sids = {r[0] for r in self._conn.execute(
-                "SELECT DISTINCT sid FROM requests WHERE sid<>''")}
+            # 放内存而不是每个请求查一次库: 会话总数很小 (实测每天几十个),
+            # 而请求是每秒级别的。启动时一次性载入, 所以重启后判定的仍是
+            # **真实**首轮, 不会因为内存清空把老会话误判。
+            self._sids = self._load_seen_sids()
         self._stop = threading.Event()
         self._flusher = threading.Thread(target=self._flush_loop, daemon=True,
                                          name="store-flusher")
@@ -2588,6 +2591,27 @@ class Store:
             "CREATE INDEX IF NOT EXISTS idx_req_sid ON requests(sid)")
 
     # -- 写入 -----------------------------------------------------
+    # "首轮"判定的取数窗口。只认最近这么多天出现过的会话: 标签只对活跃会话
+    # 有意义, 而 requests 表是只增不减的 (实测 ~4200 行/天), 全量 DISTINCT
+    # 会让启动耗时和内存随时间线性上涨。30 天前的对话重启后再回来, 会被标成
+    # 首轮 —— 那种情况本身也几乎不会发生, 且代价只是多一个标记。
+    SID_WINDOW_DAYS = 30
+
+    def _load_seen_sids(self) -> set:
+        """载入窗口内见过的会话 id。
+
+        失败就当"一个都没见过": 标签是纯展示功能, 指标库出问题绝不该让整个
+        代理起不来 (面板少个标记是可以接受的, 服务不可用不是)。
+        """
+        since = time.time() - self.SID_WINDOW_DAYS * 86400
+        try:
+            return {r[0] for r in self._conn.execute(
+                "SELECT DISTINCT sid FROM requests WHERE sid<>'' AND ts>=?",
+                (since,))}
+        except sqlite3.Error as e:
+            sys.stderr.write(f"[proxy] 载入会话 id 失败, 首轮标签将偏保守: {e}\n")
+            return set()
+
     def touch_sid(self, sid: str) -> bool:
         """登记会话 id; 返回 True 表示第一次见到 (= 该会话的首条请求)。
 

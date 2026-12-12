@@ -34,6 +34,7 @@ import re
 import sqlite3
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -104,6 +105,13 @@ def test_agent_defensive():
     got = proxy._agent_type(Hdrs({"X-Agent-Type": '<script>"a,b"&c'}))
     ok("HTML/CSV metacharacters removed", got == "scriptabc", "got %r" % got)
 
+    # str.isalnum() 对中文、全角字母、带重音的字母都是 True —— 用它做白名单
+    # 会漏掉一整类字符, 而那些值会原样进面板列和 CSV。
+    ok("non-ASCII letters are dropped, not just punctuation",
+       proxy._agent_type(Hdrs({"X-Agent-Type": "中文ＡＢé"})) == "")
+    ok("ASCII digits and ._- survive",
+       proxy._agent_type(Hdrs({"X-Agent-Type": "a1.b-c_9"})) == "a1.b-c_9")
+
     class Boom:
         def get(self, key, default=None):
             raise RuntimeError("header parser exploded")
@@ -155,7 +163,8 @@ def test_schema_columns():
             stream INTEGER NOT NULL DEFAULT 0, status INTEGER,
             sid TEXT DEFAULT '', prompt_tokens INTEGER DEFAULT 0,
             cached_tokens INTEGER DEFAULT 0, in_flight INTEGER DEFAULT 1)""")
-        c.execute("INSERT INTO requests (rid, ts, model, sid) VALUES ('x', 1, 'm', 'ses_old')")
+        c.execute("INSERT INTO requests (rid, ts, model, sid) VALUES ('x', ?, 'm', 'ses_old')",
+                  (time.time() - 60,))
         c.commit()
         c.close()
 
@@ -221,6 +230,42 @@ def test_wiring():
        "touch_sid(sid)" not in seg)
     ok("first turn is judged inside begin()",
        'cols.index("first_turn")' in src and "sid0 not in self._sids" in src)
+
+
+def test_seen_sid_loading_is_bounded_and_safe():
+    """载入必须①有界②失败不致命。
+
+    标签是纯展示功能。指标库损坏 (或 requests 表被外部工具改动) 时, 最坏的
+    结果应该是"首轮标记偏保守", 绝不该是代理起不来。
+    """
+    tmp = tempfile.mkdtemp(prefix="ocp-tags-")
+    try:
+        path = str(pathlib.Path(tmp) / "t.db")
+        st = proxy.Store(path)
+        now = time.time()
+        # 窗口内一条, 窗口外一条 (老 31 天)。
+        st.begin(rid="new", sid="ses_recent", ts=now - 3600)
+        st.begin(rid="old", sid="ses_ancient", ts=now - 31 * 86400)
+        st.flush(force=True)
+        st.close()
+
+        st2 = proxy.Store(path)
+        ok("a conversation inside the window is remembered",
+           st2.touch_sid("ses_recent") is False)
+        ok("a conversation older than the window is not loaded "
+           "(bounded memory beats a perfect label)", st2.touch_sid("ses_ancient") is True)
+        st2.close()
+
+        # 表被拿掉之后, 载入应退化成空集而不是抛异常。
+        st3 = proxy.Store(path)
+        st3._conn.execute("DROP TABLE requests")
+        got = st3._load_seen_sids()
+        ok("loading degrades to an empty set when the table is gone", got == set(),
+           "%r" % (got,))
+        st3.close()
+    finally:
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_begin_infers_first_turn():
@@ -301,7 +346,8 @@ def test_api_exposes_fields():
 def main():
     for fn in (test_agent_normalised, test_agent_defensive,
                test_first_turn_from_store, test_schema_columns,
-               test_begin_persists_tags, test_begin_infers_first_turn,
+               test_begin_persists_tags, test_seen_sid_loading_is_bounded_and_safe,
+               test_begin_infers_first_turn,
                test_wiring, test_dashboard, test_csv, test_api_exposes_fields):
         print("- %s" % fn.__name__)
         fn()
