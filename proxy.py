@@ -3068,6 +3068,17 @@ h2 em{font:11px var(--mono);font-style:normal;letter-spacing:0;text-transform:no
 .twrap::-webkit-scrollbar-thumb{background:#2a3342;border-radius:5px}
 .twrap::-webkit-scrollbar-track{background:transparent}
 .twrap:focus-visible{outline-offset:-2px}
+.twrap[hidden]{display:none}
+/* 可折叠模块: 标题本身就是按钮。箭头只是 aria-expanded 的视觉反映,
+   键盘 (button 自带 Enter/Space) 和读屏走的是同一份状态。 */
+h2 .h2btn{display:flex;flex:1 1 auto;align-items:baseline;gap:8px;min-width:0;
+  margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;
+  letter-spacing:inherit;text-transform:inherit;text-align:left;cursor:pointer}
+h2 .h2btn:hover{color:var(--fg)}
+h2 .h2btn .cv{width:9px;height:9px;flex:none;color:var(--faint);
+  transition:transform .16s ease}
+h2 .h2btn[aria-expanded="false"] .cv{transform:rotate(-90deg)}
+h2 .h2btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px;border-radius:4px}
 table{width:100%;border-collapse:collapse;font:12px/1.55 var(--mono)}
 table.wide{min-width:920px}
 th{padding:8px 11px;border-bottom:1px solid var(--line);background:var(--panel2);
@@ -3240,8 +3251,12 @@ tbody tr:hover td{background:#151b26}
 </section>
 
 <section>
-  <h2>逐模型汇总 <em id="h-break"></em></h2>
-  <div class="twrap" role="region" aria-label="逐模型汇总" tabindex="0">
+  <h2><button class="h2btn" type="button" data-fold="model" aria-expanded="true"
+      aria-controls="body-model"><svg class="cv" viewBox="0 0 10 10" aria-hidden="true"
+      ><path d="M2 4l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6"
+      stroke-linecap="round" stroke-linejoin="round"/></svg>逐模型汇总
+      <em id="h-break"></em></button></h2>
+  <div class="twrap" id="body-model" role="region" aria-label="逐模型汇总" tabindex="0">
     <table>
       <caption class="sr-only">按模型聚合的请求量、Token、缓存命中与费用</caption>
       <thead><tr>
@@ -3281,6 +3296,26 @@ tbody tr:hover td{background:#151b26}
 
 <script>
 const $ = id => document.getElementById(id);
+
+/* ---------------- 可折叠模块 ---------------- */
+// 状态记在 localStorage, 刷新后保持; 默认展开。
+// 读数先取 localStorage 再落地, 避免"先画开、再跳成收起"的闪烁。
+document.querySelectorAll('[data-fold]').forEach(function (btn) {
+  const key = 'wb.fold.' + btn.dataset.fold;
+  const body = document.getElementById(btn.getAttribute('aria-controls'));
+  function apply(open) {
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (body) body.hidden = !open;
+  }
+  let saved = null;
+  try { saved = localStorage.getItem(key); } catch (e) {}
+  apply(saved === null ? true : saved === '1');
+  btn.addEventListener('click', function () {
+    const open = btn.getAttribute('aria-expanded') !== 'true';
+    apply(open);
+    try { localStorage.setItem(key, open ? '1' : '0'); } catch (e) {}
+  });
+});
 
 /* ---------------- 数字与单位 ---------------- */
 // Token 数量按量级选单位: 小于 1000 用「个数」, 之后 K / M / B / T。
